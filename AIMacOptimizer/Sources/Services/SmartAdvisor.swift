@@ -287,7 +287,7 @@ final class SmartAdvisor {
             }
 
             suggestions.append(OptimizationSuggestion(
-                type: .clearCache,
+                type: .reviewChromeExtensions,
                 title: L10n.suggestHeavyChromeExtensions(count: heavyExtensions.count),
                 description: L10n.suggestRuntimeMemory(Int(runtimeEstimate)),
                 estimatedSavingMB: runtimeEstimate,
@@ -322,86 +322,54 @@ final class SmartAdvisor {
             ))
         }
 
-        // 8. Temporary files
-        let tempFiles = optimizer.getTempFileInfo()
-        if !tempFiles.isEmpty {
-            let totalTempMB = tempFiles.reduce(0.0) { $0 + $1.sizeMB }
-            if totalTempMB > 100 {
-                let tempDetails = tempFiles.map { temp -> SuggestionDetailItem in
-                    let isTrash = temp.name.contains("ゴミ箱")
-                    return SuggestionDetailItem(
-                        name: temp.name,
-                        // ゴミ箱を空にするのは取り消せない完全削除なので、デフォルトでは選択しない。
-                        // /tmp（再起動で消える一時ファイル）のみデフォルト選択。
-                        detail: classifyTempFileDetail(temp),
-                        sizeMB: temp.sizeMB,
-                        isSelected: !isTrash && temp.name.contains("/tmp"),
-                        isRecommended: !isTrash && temp.sizeMB > 500
-                    )
-                }
-
-                suggestions.append(OptimizationSuggestion(
-                    type: .clearTmpFiles,
-                    title: L10n.suggestClearTmpFiles,
-                    description: L10n.estimatedFreeMB(Int(totalTempMB)),
-                    estimatedSavingMB: totalTempMB * 0.7, // Won't delete everything
-                    detailItems: tempDetails,
-                    action: { [weak self] selected in
-                        guard let self else { return ActionOutcome(succeeded: false) }
-                        // チェックされた対象だけを削除する（ゴミ箱と/tmpを取り違えない）
-                        let clearTrash = zip(tempFiles, selected)
-                            .contains { $0.0.name.contains("ゴミ箱") && $0.1.isSelected }
-                        let clearTmp = zip(tempFiles, selected)
-                            .contains { $0.0.name.contains("/tmp") && $0.1.isSelected }
-                        guard clearTrash || clearTmp else { return ActionOutcome(succeeded: false) }
-                        let freed = await self.optimizer.clearTempFiles(clearTmp: clearTmp, clearTrash: clearTrash)
-                        // 一時ファイル/ゴミ箱の削除はディスクを空ける（RAMではない）
-                        return ActionOutcome(succeeded: freed > 0, freedDiskMB: freed)
+        // Emptying the Trash requires an explicit selection.
+        let trashMB = optimizer.getTrashSizeMB()
+        if trashMB > 100 {
+            suggestions.append(OptimizationSuggestion(
+                type: .emptyTrash,
+                title: L10n.suggestEmptyTrash,
+                description: L10n.estimatedFreeMB(Int(trashMB)),
+                estimatedSavingMB: trashMB,
+                detailItems: [SuggestionDetailItem(
+                    name: L10n.suggestEmptyTrash,
+                    detail: L10n.emptyTrashWarning,
+                    sizeMB: trashMB,
+                    isSelected: false,
+                    isRecommended: false
+                )],
+                action: { [weak self] selected in
+                    guard let self, selected.contains(where: \.isSelected) else {
+                        return ActionOutcome(succeeded: false)
                     }
-                ))
-            }
+                    let freed = await self.optimizer.emptyTrash()
+                    return ActionOutcome(succeeded: freed > 0, freedDiskMB: freed)
+                }
+            ))
         }
 
-        // 9. DNS cache flush + Font cache (safe mode only)
-        // ⚠️ DNS/フォントのフラッシュは「解放される容量」を実測できない（固定の見込み値は出さない）。
-        // 監査指摘に従い、効果量(MB)を偽装せず、メンテナンス系の情報項目として扱う（estimatedSaving=0）。
-        let dnsEstimate: Double = 0
-        let dnsDetails = [
-            SuggestionDetailItem(
-                name: "DNSキャッシュ",
-                detail: "名前解決のキャッシュをクリアします。解放容量は計測できないため数値は表示しません。ネットワーク不調の解消に有効で、削除後は自動再構築されます。",
-                sizeMB: 0,
-                isSelected: true,
-                isRecommended: true
-            ),
-            SuggestionDetailItem(
-                name: "フォントキャッシュ（安全モード）",
-                detail: "フォントサーバーのメモリキャッシュのみフラッシュします（フォントファイルは削除しません）。解放容量は計測できないため数値は表示しません。⚠️ フォントDB削除はブラウザのフォント読み込みに影響するため行いません",
-                sizeMB: 0,
-                isSelected: false,  // デフォルトOFF — ユーザーが明示的に選択
-                isRecommended: false
-            )
-        ]
-
+        // Font troubleshooting remains available by explicit selection.
         suggestions.append(OptimizationSuggestion(
-            type: .flushDNS,
-            title: L10n.suggestClearDNSCache,
-            description: "メンテナンス（解放容量は非表示）",
-            estimatedSavingMB: dnsEstimate,
-            detailItems: dnsDetails,
+            type: .flushFontCache,
+            title: L10n.suggestFlushFontCache,
+            description: L10n.flushFontCacheDescription,
+            estimatedSavingMB: 0,
+            detailItems: [SuggestionDetailItem(
+                name: L10n.suggestFlushFontCache,
+                detail: L10n.flushFontCacheDescription,
+                sizeMB: 0,
+                isSelected: false,
+                isRecommended: false
+            )],
             action: { [weak self] selected in
-                guard let self else { return ActionOutcome(succeeded: false) }
-                let dnsOn = selected.first?.isSelected ?? true
-                let fontOn = selected.count > 1 ? selected[1].isSelected : false
-                var ok = false
-                if dnsOn, await self.optimizer.flushDNSCache() { ok = true }
-                // Font cache: safe mode only (flush in-memory, no file deletion)
-                if fontOn, await self.optimizer.clearFontCache(level: .safe) { ok = true }
-                return ActionOutcome(succeeded: ok)
+                guard let self, selected.contains(where: \.isSelected) else {
+                    return ActionOutcome(succeeded: false)
+                }
+                let success = await self.optimizer.clearFontCache(level: .safe)
+                return ActionOutcome(succeeded: success)
             }
         ))
 
-        // 10. Swap warning (if excessive)
+        // Swap warning (if excessive)
         let swapInfo = optimizer.getSwapInfo(systemMemory: systemMemory, processes: processes)
         if swapInfo.isExcessive {
             // 高メモリアプリを実メモリ付きで提示し、選択したものを実際に終了できるようにする
@@ -439,12 +407,6 @@ final class SmartAdvisor {
                 }
             ))
         }
-
-        // 11. RAM purge は提案しない。
-        //   `/usr/sbin/purge` は管理者権限が無いと必ず失敗し(Operation not permitted)、
-        //   仮に動いても本アプリの空きメモリ指標(inactiveを既に空き扱い)ではほぼ0にしか反映されない。
-        //   「推定○○MB解放」と表示して実際は0、という乖離を生むため、ユーザー向け提案から除外する。
-        //   メモリ解放は「実測できるアプリ終了・タブ/キャッシュ削除」で行う。
 
         // Sort by estimated savings (highest first), but swap warning always at top if present
         return suggestions.sorted { a, b in
@@ -537,27 +499,6 @@ final class SmartAdvisor {
         if tab.url.contains("google.com/search") || tab.url.contains("bing.com/search") { return "検索結果ページ — 閲覧済みなら閉じる推奨" }
         if tab.category == .closeable { return "長時間未使用 — 閉じる推奨" }
         return "重複タブ — 1つだけ残せば十分"
-    }
-
-    /// Classify temp file items with safety guidance
-    private func classifyTempFileDetail(_ temp: (path: String, name: String, sizeMB: Double, description: String)) -> String {
-        let sizePart = String(format: "%.0f MB", temp.sizeMB)
-        let name = temp.name.lowercased()
-
-        if name.contains("ゴミ箱") || name.contains("trash") {
-            return "\(sizePart)。ゴミ箱の中身は既に削除済みのファイルです。安全に完全削除できます"
-        }
-        if name.contains("/tmp") || name.contains("一時") {
-            return "\(sizePart)。システム一時ファイルで再起動時に自動削除されるものです。安全に削除できます"
-        }
-        if name.contains("cache") || name.contains("キャッシュ") {
-            return "\(sizePart)。アプリのキャッシュデータ。削除しても自動再生成されます。安全に削除できます"
-        }
-        if name.contains("log") || name.contains("ログ") {
-            return "\(sizePart)。アプリやシステムのログ。トラブル調査中でなければ安全に削除できます"
-        }
-        // Default
-        return "\(temp.description) — \(sizePart)。通常は安全に削除できますが、心配な場合はスキップしても問題ありません"
     }
 
     private func classifySafariTabReason(title: String, url: String) -> String {

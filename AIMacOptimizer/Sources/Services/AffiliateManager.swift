@@ -17,9 +17,16 @@ enum AffiliateCategory: String {
     case security = "セキュリティ"
 }
 
-/// Manages contextual affiliate recommendations shown to Free tier users
+/// Manages contextual product recommendations and their opt-out.
 final class AffiliateManager {
     static let shared = AffiliateManager()
+    static let recommendationsEnabledKey = "showAffiliateRecommendations"
+    static let recommendationsEnabledByDefault = true
+
+    static var recommendationsEnabled: Bool {
+        UserDefaults.standard.object(forKey: recommendationsEnabledKey) as? Bool ?? recommendationsEnabledByDefault
+    }
+
     private init() {}
 
     // MARK: - Affiliate Product Database
@@ -48,17 +55,17 @@ final class AffiliateManager {
 
     // 言語設定を反映するため computed（アクセスのたびに現在の言語でURLを生成）
     private var affiliateProducts: [AffiliateRecommendation] {[
-        // Memory-related（Apple Silicon は増設不可のため、外付けSSDでSwap負荷を軽減する方向で誘導）
+        // General Mac accessories
         AffiliateRecommendation(
-            title: "メモリ不足を軽くする方法",
-            description: "RAMが常に高い → 外付けSSD活用や周辺環境の見直しで改善",
+            title: "Mac用の周辺機器",
+            description: "用途や接続端子に合う機器を比較できます",
             icon: "memorychip",
             affiliateURL: AffiliateManager.amazonSearch("Mac%20%E5%91%A8%E8%BE%BA%E6%A9%9F%E5%99%A8"),
             category: .memory
         ),
         AffiliateRecommendation(
             title: "ストレージ容量を増やす方法",
-            description: "空き容量を根本的に増やすなら外付けSSDが手軽（写真・動画・古い資料を退避）",
+            description: "外付けSSDに写真・動画・古い資料を移せます",
             icon: "externaldrive",
             // 「外付けSSD」で検索（広めに誘導してクリック率を上げる）
             affiliateURL: AffiliateManager.amazonSearch("%E5%A4%96%E4%BB%98%E3%81%91SSD"),
@@ -66,15 +73,15 @@ final class AffiliateManager {
         ),
         AffiliateRecommendation(
             title: "iCloud+ 50GB プラン",
-            description: "月額¥130でクラウドに退避（外付けが不要な人向け）",
+            description: "写真やファイルをクラウドに保存できる有料プラン",
             icon: "icloud",
             affiliateURL: "https://www.apple.com/icloud/",
             category: .storage
         ),
         // Performance
         AffiliateRecommendation(
-            title: "MacBook の買い替えで快適に",
-            description: "古いMacからの買い替えで劇的改善",
+            title: "MacBookの買い替えを検討する",
+            description: "用途に合うメモリ容量やストレージ容量を比較できます",
             icon: "laptopcomputer",
             affiliateURL: AffiliateManager.amazonSearch("MacBook%20Air"),
             category: .performance
@@ -104,9 +111,10 @@ final class AffiliateManager {
         storageFreeGB: Double,
         storageTotalGB: Double
     ) -> [AffiliateRecommendation] {
+        guard Self.recommendationsEnabled else { return [] }
         var recommendations: [AffiliateRecommendation] = []
 
-        // High memory usage → recommend RAM upgrade or new Mac
+        // Show general accessories in the memory tab when usage is high.
         if memoryUsagePercent > 80 {
             if let ram = affiliateProducts.first(where: { $0.category == .memory }) {
                 recommendations.append(ram)
@@ -145,6 +153,7 @@ final class AffiliateManager {
 
     /// Track affiliate click for analytics (future: send to analytics backend)
     func trackClick(recommendation: AffiliateRecommendation) {
+        guard Self.recommendationsEnabled else { return }
         let defaults = UserDefaults.standard
         let key = "affiliate_clicks_\(recommendation.category.rawValue)"
         let count = defaults.integer(forKey: key)

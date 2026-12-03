@@ -34,7 +34,7 @@ enum TabCategory: String, CaseIterable {
 
 /// 最適化アクションの実行結果。
 /// 「メモリ解放」と「ディスク解放」は別物なので分けて返す。
-/// （キャッシュ/一時ファイル/ゴミ箱の削除はディスクを空けるがRAMは増やさない。
+/// （キャッシュ/ゴミ箱の削除はディスクを空けるがRAMは増やさない。
 ///  これらをRAM解放量として表示していたため「2GB解放と出たのに実測0MB」が起きていた）
 struct ActionOutcome {
     var succeeded: Bool
@@ -64,6 +64,12 @@ struct OptimizationSuggestion: Identifiable {
         self.estimatedSavingMB = estimatedSavingMB
         self.detailItems = detailItems
         self.action = action
+    }
+
+    var hasSelectedTargets: Bool {
+        // A swap warning can be shown even when there are no apps the user can quit.
+        if detailItems.isEmpty { return type != .swapWarning }
+        return detailItems.contains(where: \.isSelected)
     }
 
     var savingFormatted: String {
@@ -97,11 +103,9 @@ enum SuggestionType: String {
     case quitApp = "アプリを終了"
     case quitHeavyApp = "メモリの多いアプリを終了"
     case restartApp = "アプリを再起動"
-    case purgeRAM = "RAMキャッシュをパージ"
-    case clearCache = "キャッシュを削除"
-    case flushDNS = "DNSキャッシュをフラッシュ"
+    case reviewChromeExtensions = "Chrome拡張機能を見直し"
     case flushFontCache = "フォントキャッシュをクリア"
-    case clearTmpFiles = "一時ファイルを削除"
+    case emptyTrash = "ゴミ箱を空にする"
     case disableLoginItem = "ログイン項目を無効化"
     case swapWarning = "Swap使用量の警告"
     case clearBrowserCache = "ブラウザキャッシュを削除"

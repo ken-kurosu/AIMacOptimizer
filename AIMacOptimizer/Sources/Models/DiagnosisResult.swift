@@ -86,7 +86,7 @@ enum DiagnosisCategory: String, Codable {
 
 /// Type of auto-fix action available for a finding
 enum DiagnosisFixAction: String, Codable {
-    case purgeRAM = "purge_ram"
+    case purgeRAM = "purge_ram"  // Legacy value retained for decoding.
     case quitApp = "quit_app"
     case clearCache = "clear_cache"
     case clearDerivedData = "clear_derived_data"
@@ -99,7 +99,6 @@ enum DiagnosisFixAction: String, Codable {
     /// Localized button label (rawValue kept stable for Codable)
     var buttonLabel: String {
         switch self {
-        case .purgeRAM: return L10n.fixPurgeRAM
         case .quitApp: return L10n.fixQuitApp
         case .clearCache: return L10n.fixClearCache
         case .clearDerivedData: return L10n.fixClearDerivedData
@@ -107,18 +106,17 @@ enum DiagnosisFixAction: String, Codable {
         case .flushDNS: return L10n.fixFlushDNS
         case .openSystemSettings: return L10n.fixOpenSystemSettings
         case .openFontBook: return L10n.fixOpenFontBook
-        case .none: return ""
+        case .none, .purgeRAM: return ""
         }
     }
 
     var icon: String {
         switch self {
-        case .purgeRAM: return "bolt.fill"
         case .quitApp: return "xmark.circle.fill"
         case .clearCache, .clearDerivedData, .clearBrowserCache: return "trash.fill"
         case .flushDNS: return "arrow.clockwise"
         case .openSystemSettings, .openFontBook: return "gear"
-        case .none: return ""
+        case .none, .purgeRAM: return ""
         }
     }
 
@@ -149,6 +147,8 @@ struct DiagnosisFinding: Identifiable, Codable {
     let fixTarget: String
     /// Key-value data for AI chat context
     let rawData: [String: String]
+
+    var canExecuteFix: Bool { isAutoFixable && fixAction != .none && fixAction != .purgeRAM }
 
     init(category: DiagnosisCategory, severity: DiagnosisSeverity, title: String,
          detail: String, suggestion: String, isAutoFixable: Bool = false,

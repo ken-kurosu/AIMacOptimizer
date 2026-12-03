@@ -208,6 +208,8 @@ struct AIChatView: View {
 
 struct ChatBubble: View {
     let message: ChatMessage
+    @AppStorage(AffiliateManager.recommendationsEnabledKey)
+    private var showAffiliateRecommendations = AffiliateManager.recommendationsEnabledByDefault
     var onAction: ((ChatActionDescriptor) -> Void)? = nil
 
     var body: some View {
@@ -226,14 +228,15 @@ struct ChatBubble: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 // 実行できるアクション（削除提案など）をボタン表示
-                if !message.actions.isEmpty {
+                let visibleActions = message.actions.filter { showAffiliateRecommendations || $0.type != .openAffiliateURL }
+                if !visibleActions.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(message.actions) { action in
+                        ForEach(visibleActions) { action in
                             Button(action: { onAction?(action) }) {
                                 HStack(spacing: 5) {
                                     Image(systemName: actionIcon(action))
                                         .font(.system(size: 9))
-                                    Text(action.label)
+                                    Text(action.type == .openAffiliateURL ? "\(L10n.affiliateLabel) · \(action.label)" : action.label)
                                         .font(.system(size: 11, weight: .medium))
                                         .lineLimit(1)
                                 }
@@ -244,6 +247,11 @@ struct ChatBubble: View {
                                 .cornerRadius(8)
                             }
                             .buttonStyle(.plain)
+                            if action.type == .openAffiliateURL {
+                                Text(L10n.affiliateDisclosure)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
                         }
                     }
                 }
@@ -274,7 +282,7 @@ struct ChatBubble: View {
 
     private func actionIcon(_ a: ChatActionDescriptor) -> String {
         switch a.type {
-        case .openURL: return "arrow.up.right.square"
+        case .openAffiliateURL: return "arrow.up.right.square"
         case .deleteCacheSafe: return "trash.fill"
         case .moveToTrash: return "exclamationmark.triangle.fill"
         }
@@ -282,7 +290,7 @@ struct ChatBubble: View {
 
     private func actionColor(_ a: ChatActionDescriptor) -> Color {
         switch a.type {
-        case .openURL: return .green
+        case .openAffiliateURL: return .green
         case .deleteCacheSafe: return .blue
         case .moveToTrash: return .orange
         }

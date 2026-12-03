@@ -194,7 +194,7 @@ struct DiagnosisView: View {
             Divider()
             
             // Fix All button (if there are auto-fixable findings)
-            let fixableCount = report.findings.filter { $0.isAutoFixable && $0.fixAction != .none }.count
+            let fixableCount = report.findings.filter(\.canExecuteFix).count
             if fixableCount > 0 {
                 fixAllSection(fixableCount: fixableCount)
                 Divider()
@@ -529,7 +529,7 @@ struct FindingRow: View {
                     Spacer()
                     
                     // Show fix badge on collapsed row if auto-fixable
-                    if !isExpanded && finding.isAutoFixable && finding.fixAction != .none {
+                    if !isExpanded && finding.canExecuteFix {
                         Image(systemName: "wand.and.stars")
                             .font(.system(size: 10))
                             .foregroundColor(.blue)
@@ -551,7 +551,7 @@ struct FindingRow: View {
                         Image(systemName: "lightbulb.fill")
                             .font(.system(size: 10))
                             .foregroundColor(.yellow)
-                        Text(finding.suggestion)
+                        Text(finding.fixAction == .purgeRAM ? L10n.ramPurgeNote : finding.suggestion)
                             .font(.system(size: 11))
                             .foregroundColor(.primary)
                     }
@@ -602,7 +602,7 @@ struct FindingRow: View {
                     }
 
                     // Auto-fix button
-                    if finding.isAutoFixable && finding.fixAction != .none {
+                    if finding.canExecuteFix {
                         Button(action: {
                             Task {
                                 isFixingThis = true

@@ -16,7 +16,9 @@ struct SettingsView: View {
     @StateObject private var license = LicenseManager.shared
     @ObservedObject private var diskGuard = DiskGuard.shared
     @ObservedObject private var updateService = UpdateService.shared
-    @AppStorage("autoUpdateEnabled") private var autoUpdateEnabled = true
+    @AppStorage(UpdateService.automaticCheckKey) private var automaticCheckEnabled = true
+    @AppStorage(AffiliateManager.recommendationsEnabledKey)
+    private var showAffiliateRecommendations = AffiliateManager.recommendationsEnabledByDefault
     @AppStorage("analyticsEnabled") private var analyticsEnabled = true  // 既定ON（AnalyticsService.enabled と揃える）
     @ObservedObject private var nav = SettingsNavigation.shared
     @ObservedObject private var scheduleManager = ScheduleManager.shared
@@ -136,6 +138,21 @@ struct SettingsView: View {
 
             } header: {
                 Text(L10n.language)
+            }
+
+            Section {
+                Toggle(L10n.showAffiliateRecommendations, isOn: $showAffiliateRecommendations)
+                Text(L10n.affiliateDisclosure)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            Section {
+                DisclosureGroup(L10n.advancedSettings) {
+                    Text(L10n.ramPurgeNote)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
@@ -666,13 +683,10 @@ struct SettingsView: View {
 
             Divider()
 
-            // 自動アップデート（App Store 外配布のため独自アップデーター）
+            // 公式リリースの更新確認
             VStack(spacing: 8) {
-                Toggle("自動アップデート", isOn: $autoUpdateEnabled)
+                Toggle(L10n.updateAutomaticCheck, isOn: $automaticCheckEnabled)
                     .toggleStyle(.switch)
-                    .onChange(of: autoUpdateEnabled) { newValue in
-                        UpdateService.shared.autoUpdateEnabled = newValue
-                    }
                 HStack(spacing: 10) {
                     Button {
                         Task { await updateService.check(userInitiated: true) }
@@ -680,11 +694,11 @@ struct SettingsView: View {
                         if updateService.isBusy {
                             ProgressView().controlSize(.small)
                         } else {
-                            Text("アップデートを確認")
+                            Text(L10n.updateCheckButton)
                         }
                     }
                     .disabled(updateService.isBusy)
-                    Button("リリースページ") { updateService.openReleasesPage() }
+                    Button(L10n.updateReleasesPage) { updateService.openReleasesPage() }
                         .buttonStyle(.link)
                 }
                 if !updateService.statusMessage.isEmpty {
@@ -693,7 +707,7 @@ struct SettingsView: View {
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
                 }
-                Text("新しいバージョンを自動でダウンロードして更新します（配布は公証済み）。")
+                Text(L10n.updateSettingsNote)
                     .font(.caption2)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)

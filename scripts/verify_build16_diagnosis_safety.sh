@@ -12,9 +12,9 @@ swiftc \
 
 "$VERIFY_TMP/Build16DiagnosisSafetyVerifier"
 
-# 本番の一括修復経路が isAutoFixable のみを実行し、Simulator finding が
+# 本番の一括修復経路が canExecuteFix を使い、Simulator finding が
 # isAutoFixable:false / action:noneになる配線を維持していることを確認する。
 ENGINE="$PROJECT_DIR/AIMacOptimizer/Sources/Services/DeepDiagnosisEngine.swift"
-rg -q 'filter \{ \$0\.isAutoFixable && \$0\.fixAction != \.none \}' "$ENGINE"
+rg -q -F 'report.findings.filter(\.canExecuteFix)' "$ENGINE"
 rg -q 'isAutoFixable: !isSimulator' "$ENGINE"
 rg -q 'fixAction: isSimulator \? \.none' "$ENGINE"

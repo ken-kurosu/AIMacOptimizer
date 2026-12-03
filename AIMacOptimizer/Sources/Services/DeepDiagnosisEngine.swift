@@ -91,9 +91,7 @@ final class DeepDiagnosisEngine: ObservableObject {
         }
         switch finding.fixAction {
         case .purgeRAM:
-            // purge は管理者権限が無いと必ず失敗し、効果も空きメモリ指標にほぼ反映されないため実行しない。
-            // 実測で効果の出る操作へ誘導する。
-            return audited("メモリタブから、使っていないアプリやタブを終了してください（解放量は実測で表示されます）。", succeeded: false)
+            return L10n.ramPurgeNote
 
         case .quitApp:
             let appName = finding.fixTarget
@@ -176,7 +174,7 @@ final class DeepDiagnosisEngine: ObservableObject {
     func executeAllFixes() async -> (fixed: Int, messages: [String], pendingRisky: [DiagnosisFinding]) {
         guard let report = lastReport else { return (0, ["診断を先に実行してください"], []) }
 
-        let fixable = report.findings.filter { $0.isAutoFixable && $0.fixAction != .none }
+        let fixable = report.findings.filter(\.canExecuteFix)
         let safe = fixable.filter { !$0.fixAction.isRisky }
         let risky = fixable.filter { $0.fixAction.isRisky }
 

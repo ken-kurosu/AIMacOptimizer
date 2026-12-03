@@ -91,7 +91,7 @@ final class AIChatService: ObservableObject {
 
         以下はユーザーのMacの最新診断レポートです:
 
-        \(diagnosisContext.isEmpty ? "（診断レポートはまだありません。先にDeep Diagnosisを実行してください）" : diagnosisContext)
+        \(diagnosisContext.isEmpty ? "（診断レポートはまだありません。先に詳細診断を実行してください）" : diagnosisContext)
         """
     }
 
@@ -155,7 +155,7 @@ final class AIChatService: ObservableObject {
             lines.append("スキャンの結果、目立って大きい不要ファイルは見つかりませんでした。")
             lines.append("空きが少ない場合は、写真・動画・アプリ本体など個人ファイルの整理をご検討ください。")
             appendBoostText(&lines, info: info, safeFreeableMB: 0)
-            return (lines.joined(separator: "\n"), [storageBoostAction()])
+            return (lines.joined(separator: "\n"), storageBoostAction().map { [$0] } ?? [])
         }
 
         lines.append("容量を使っている項目（大きい順）と安全度")
@@ -183,8 +183,7 @@ final class AIChatService: ObservableObject {
         lines.append("")
         lines.append("下のボタンから、その場で削除できます。「安全」は消しても支障ありません。「要確認」は個人ファイルの可能性があるため、中身をご確認のうえ実行してください。")
         appendBoostText(&lines, info: info, safeFreeableMB: safeFreeableMB)
-        // 容量を増やす方法（おすすめリンク）を常に最後に添える
-        actions.append(storageBoostAction())
+        if let action = storageBoostAction() { actions.append(action) }
         return (lines.joined(separator: "\n"), actions)
     }
 
@@ -198,11 +197,12 @@ final class AIChatService: ObservableObject {
     }
 
     /// 「ストレージ容量を増やす方法」を開くアクション（おすすめ商品ページ）
-    private func storageBoostAction() -> ChatActionDescriptor {
+    private func storageBoostAction() -> ChatActionDescriptor? {
+        guard AffiliateManager.recommendationsEnabled else { return nil }
         let url = AffiliateManager.amazonSearch("%E5%A4%96%E4%BB%98%E3%81%91SSD")
         return ChatActionDescriptor(
-            label: "ストレージ容量を増やす方法を見る",
-            type: .openURL,
+            label: L10n.affiliateStorageLink,
+            type: .openAffiliateURL,
             path: url,
             sizeMB: 0,
             risk: "リンク"
@@ -212,10 +212,9 @@ final class AIChatService: ObservableObject {
     /// チャット上のアクション（削除/ゴミ箱/リンク）を実行し、結果メッセージを追加する
     func performChatAction(_ action: ChatActionDescriptor) async {
         // リンクを開くアクション（おすすめ商品など）は別処理
-        if action.type == .openURL {
-            if let url = URL(string: action.path) {
-                NSWorkspace.shared.open(url)
-            }
+        if action.type == .openAffiliateURL {
+            guard AffiliateManager.recommendationsEnabled, let url = URL(string: action.path) else { return }
+            NSWorkspace.shared.open(url)
             return
         }
 
@@ -243,7 +242,7 @@ final class AIChatService: ObservableObject {
             msg = ok
                 ? "「\(name)」をゴミ箱へ移動しました（約\(fmt(action.sizeMB))）。ゴミ箱を空にすると実際に空き容量が増えます。"
                 : "「\(name)」の移動に失敗しました。使用中/権限の都合でスキップされた可能性があります。"
-        case .openURL:
+        case .openAffiliateURL:
             msg = "「\(name)」の処理に失敗しました。"
         }
         messages.append(ChatMessage(role: .assistant, content: msg))

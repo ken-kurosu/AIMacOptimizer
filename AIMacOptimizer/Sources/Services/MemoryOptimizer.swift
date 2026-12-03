@@ -9,10 +9,9 @@ final class MemoryOptimizer {
     /// Results of an optimization run
     struct OptimizationResult {
         let freedMB: Double        // 実際に増えたRAM空き(MB)
-        let freedDiskMB: Double    // 実際に空けたディスク容量(MB)（キャッシュ/一時ファイル/ゴミ箱）
+        let freedDiskMB: Double    // 実際に空けたディスク容量(MB)（キャッシュ/ゴミ箱）
         let closedTabs: Int
         let quitApps: [String]
-        let purged: Bool
         // 「解放MBだけだと効果が見えにくい」ため、実行前後の実測で"何が起きたか"も返す。
         /// 実行前後のメモリ使用率(%)。使用 = active + wired + compressed（空き指標と同一式）
         var usedPercentBefore: Double = 0
@@ -72,7 +71,7 @@ final class MemoryOptimizer {
 
     // MARK: - DNS Cache Flush
 
-    /// Flush macOS DNS cache to free memory used by name resolution caching
+    /// Flush macOS name resolution caches for network troubleshooting.
     func flushDNSCache() async -> Bool {
         await runShellCommand("/usr/bin/dscacheutil", arguments: ["-flushcache"])
     }
@@ -123,61 +122,10 @@ final class MemoryOptimizer {
         return getDirectorySizeMB("\(home)/Library/Caches/com.apple.FontRegistry")
     }
 
-    // MARK: - Temporary Files Cleanup
+    // MARK: - Trash
 
-    /// Get list of temporary file directories and their sizes
-    func getTempFileInfo() -> [(path: String, name: String, sizeMB: Double, description: String)] {
-        var items: [(path: String, name: String, sizeMB: Double, description: String)] = []
-        let home = NSHomeDirectory()
-
-        // 安全に削除できる、明確に一時的なものだけを対象にする。
-        // ・/var/folders は除外: macOS 管理の作業領域で稼働中アプリが使用中。OSが自動整理する
-        // ・キャッシュ/ログは「ストレージ」タブで個別に確認・削除できるためここでは扱わない
-        //   （メモリタブからの一括削除で意図せず消えるのを防ぐ）
-        let tempDirs: [(path: String, name: String, desc: String)] = [
-            ("/tmp", "システム一時ファイル (/tmp)", "1時間以上前の一時ファイルのみ削除（安全）"),
-            ("\(home)/.Trash", "ゴミ箱", "削除済みファイル（完全に消去可能）"),
-        ]
-
-        for dir in tempDirs {
-            let size = getDirectorySizeMB(dir.path)
-            if size > 10 { // Only show directories > 10MB
-                items.append((path: dir.path, name: dir.name, sizeMB: size, description: dir.desc))
-            }
-        }
-
-        return items.sorted { $0.sizeMB > $1.sizeMB }
-    }
-
-    /// 一時ファイルを実際に削除する。表示一覧と一致する安全な対象のみ削除する。
-    /// （/var/folders やキャッシュ/ログは対象外）
-    /// ユーザーが選択した対象だけを削除する。clearTrash はゴミ箱を空にする（取り消し不可）ため
-    /// 明示的に true のときだけ実行する。
-    func clearTempFiles(clearTmp: Bool, clearTrash: Bool) async -> Double {
-        var freedMB: Double = 0
-
-        // /tmp: 1時間以上前のものだけ（使用中のソケット/ロックを避ける）
-        if clearTmp {
-            let tmpPath = "/tmp"
-            if let contents = try? fileManager.contentsOfDirectory(atPath: tmpPath) {
-                for item in contents {
-                    let fullPath = "\(tmpPath)/\(item)"
-                    if let attrs = try? fileManager.attributesOfItem(atPath: fullPath),
-                       let modDate = attrs[.modificationDate] as? Date,
-                       Date().timeIntervalSince(modDate) > 3600 {
-                        let size = getItemSizeMB(fullPath)
-                        if (try? fileManager.removeItem(atPath: fullPath)) != nil { freedMB += size }
-                    }
-                }
-            }
-        }
-
-        // ゴミ箱を空にする（明示選択時のみ）
-        if clearTrash {
-            freedMB += await emptyTrash()
-        }
-
-        return freedMB
+    func getTrashSizeMB() -> Double {
+        getDirectorySizeMB("\(NSHomeDirectory())/.Trash")
     }
 
     /// Empty the user's Trash
@@ -493,7 +441,6 @@ final class MemoryOptimizer {
     ) async -> OptimizationResult {
         var closedTabs = 0
         var quitApps: [String] = []
-        var purged = false
         var freedDiskMB: Double = 0
         var anySucceeded = false
         var quitAppCount = 0
@@ -507,7 +454,7 @@ final class MemoryOptimizer {
             if let onProgress { await MainActor.run { onProgress(index, false) } }
             // 選択中の detailItems だけを処理対象にする
             let outcome = await suggestion.action(suggestion.detailItems)
-            // キャッシュ/一時ファイル等が空けたディスク容量を実測ベースで積算
+            // キャッシュ/ゴミ箱が空けたディスク容量を実測ベースで積算
             freedDiskMB += outcome.freedDiskMB
             if outcome.succeeded {
                 anySucceeded = true
@@ -521,8 +468,6 @@ final class MemoryOptimizer {
                 case .quitApp, .quitHeavyApp:
                     quitApps.append(suggestion.title)
                     quitAppCount += selectedCount
-                case .purgeRAM:
-                    purged = true
                 default:
                     break
                 }
@@ -558,7 +503,6 @@ final class MemoryOptimizer {
             freedDiskMB: freedDiskMB,
             closedTabs: closedTabs,
             quitApps: quitApps,
-            purged: purged,
             usedPercentBefore: usedPercent(snapshotBefore),
             usedPercentAfter: usedPercent(snapshotAfter),
             compressedFreedMB: compressedFreedMB,
@@ -648,9 +592,5 @@ final class MemoryOptimizer {
     func getDirectorySizeMB(_ path: String) -> Double {
         // 論理サイズ(.size)ではなく物理割当サイズで測る（削除して実際に空く量に一致させる）。
         return DiskSize.allocatedMB(atPath: path)
-    }
-
-    private func getItemSizeMB(_ path: String) -> Double {
-        DiskSize.allocatedMB(atPath: path)
     }
 }

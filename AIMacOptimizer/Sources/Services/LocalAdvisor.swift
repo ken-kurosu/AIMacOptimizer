@@ -17,7 +17,7 @@ struct LocalAdvisor {
     func answer(question: String, report: DiagnosisReport?) -> String {
         guard let report = report else {
             return """
-            まず「Deep Diagnosis（詳細診断）」を実行してください。
+            まず「詳細診断」を実行してください。
             実測データに基づいて、メモリ・ストレージ・起動項目などの具体的な改善点をご案内します。
             """
         }

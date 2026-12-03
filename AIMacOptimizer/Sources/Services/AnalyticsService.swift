@@ -69,10 +69,18 @@ final class AnalyticsService {
     private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?" }
     private var tierName: String { LicenseManager.shared.currentTier.isPro ? "pro" : "free" }
 
+    /// Checks the global analytics preference and the product recommendations opt-out.
+    func isEventEnabled(_ name: String) -> Bool {
+        guard enabled else { return false }
+        let isAffiliateEvent = name.hasPrefix("affiliate_") || name.hasPrefix("storage_affiliate_")
+        return !isAffiliateEvent || AffiliateManager.recommendationsEnabled
+    }
+
     /// イベント送信（fire-and-forget・失敗しても無視）。
     /// event: GA4規則に合わせ小文字/英数/アンダースコア。params は文字列/数値のみ。
     func track(_ event: String, _ params: [String: Any] = [:]) {
-        guard enabled else { return }
+        let name = sanitize(event)
+        guard isEventEnabled(name) else { return }
         guard let url = URL(string: "\(endpoint)?measurement_id=\(measurementID)&api_secret=\(apiSecret)") else { return }
 
         var eventParams: [String: Any] = params
@@ -83,7 +91,7 @@ final class AnalyticsService {
 
         let body: [String: Any] = [
             "client_id": clientID,
-            "events": [["name": sanitize(event), "params": eventParams]]
+            "events": [["name": name, "params": eventParams]]
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: body) else { return }
 

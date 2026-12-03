@@ -186,6 +186,8 @@ struct MemoryTabView: View {
     @ObservedObject var monitor: ProcessMonitor
     @ObservedObject var license: LicenseManager
     @StateObject private var viewModel = PopoverViewModel()
+    @AppStorage(AffiliateManager.recommendationsEnabledKey)
+    private var showAffiliateRecommendations = AffiliateManager.recommendationsEnabledByDefault
     @State private var affiliateRecs: [AffiliateRecommendation] = []
     @State private var showAllProcesses = false
 
@@ -203,7 +205,7 @@ struct MemoryTabView: View {
                 }
 
                 // おすすめ（アフィリ）はPro/Free問わず、推奨がある時だけ表示
-                if !affiliateRecs.isEmpty {
+                if showAffiliateRecommendations && !affiliateRecs.isEmpty {
                     affiliateBannerSection
                     Divider()
                 }
@@ -217,17 +219,18 @@ struct MemoryTabView: View {
                 processes: monitor.topProcesses,
                 license: license
             )
-            // Load affiliate recommendations once (not on every re-render)
-            // Pro/Free 問わず表示する（おすすめ商品は有料ユーザーにも掲載してよい）
-            if affiliateRecs.isEmpty {
-                let storageInfo = StorageAnalyzer().getStorageInfo()
-                // ストレージ系(外付けSSD等)はストレージタブに集約するので、メモリタブでは除外
-                affiliateRecs = AffiliateManager.shared.getRecommendations(
-                    memoryUsagePercent: monitor.systemMemory.usagePercent,
-                    storageFreeGB: storageInfo.freeGB,
-                    storageTotalGB: storageInfo.totalGB
-                ).filter { $0.category != .storage }
+        }
+        .task(id: showAffiliateRecommendations) {
+            guard showAffiliateRecommendations else {
+                affiliateRecs = []
+                return
             }
+            let storageInfo = StorageAnalyzer().getStorageInfo()
+            affiliateRecs = AffiliateManager.shared.getRecommendations(
+                memoryUsagePercent: monitor.systemMemory.usagePercent,
+                storageFreeGB: storageInfo.freeGB,
+                storageTotalGB: storageInfo.totalGB
+            ).filter { $0.category != .storage }
         }
     }
 
@@ -383,7 +386,7 @@ struct MemoryTabView: View {
         .padding(.bottom, 8)
     }
 
-    // MARK: - Affiliate Banner (Free users only)
+    // MARK: - Affiliate Banner
 
     private var affiliateBannerSection: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -395,9 +398,9 @@ struct MemoryTabView: View {
                     .font(.system(size: 10, weight: .medium))
                     .foregroundColor(.secondary)
                 Spacer()
-                Text("AD")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundColor(.secondary)
+                Text(L10n.affiliateLabel)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.primary)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
                     .background(Color.gray.opacity(0.15))
@@ -406,12 +409,16 @@ struct MemoryTabView: View {
             .padding(.horizontal)
             .padding(.top, 6)
 
+            Text(L10n.affiliateDisclosure)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .padding(.horizontal)
+
             ForEach(affiliateRecs) { rec in
                 Button(action: {
+                    guard AffiliateManager.recommendationsEnabled, let url = URL(string: rec.affiliateURL) else { return }
                     AffiliateManager.shared.trackClick(recommendation: rec)
-                    if let url = URL(string: rec.affiliateURL) {
-                        NSWorkspace.shared.open(url)
-                    }
+                    NSWorkspace.shared.open(url)
                 }) {
                     HStack(spacing: 8) {
                         Image(systemName: rec.icon)
@@ -458,7 +465,7 @@ struct MemoryTabView: View {
 
     private var actionSection: some View {
         VStack(spacing: 8) {
-            // ① 押す前に「これから何をするか」＋「安全である」ことを予告（中身が見えるように）
+            // 実行する操作と、削除やアプリ終了の注意点を予告
             if !viewModel.isOptimizing, let preview = viewModel.optimizePreview {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .top, spacing: 6) {
@@ -480,15 +487,17 @@ struct MemoryTabView: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "checkmark.shield.fill")
-                            .font(.system(size: 9))
-                            .foregroundColor(.green)
-                        Text(preview.riskNote)
-                            .font(.system(size: 9))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
+                    if !preview.riskNote.isEmpty {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: preview.deletesFiles ? "exclamationmark.triangle.fill" : "info.circle")
+                                .font(.system(size: 9))
+                                .foregroundColor(preview.deletesFiles ? .orange : .secondary)
+                            Text(preview.riskNote)
+                                .font(.system(size: 9))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
                     }
                 }
                 .padding(.horizontal, 10)
@@ -714,10 +723,10 @@ struct SuggestionExpandableRow: View {
     }
 
     /// 実測で解放量を出せる操作だけ「目安」を表示する。
-    /// タブ/再起動/DNS/拡張/ログイン項目/Swap は予測が当てにならない or 情報提供のみのため数値を出さない。
+    /// タブ/再起動/フォント/拡張/ログイン項目/Swap は予測が当てにならない or 情報提供のみのため数値を出さない。
     private func showsSavingEstimate(_ s: OptimizationSuggestion) -> Bool {
         switch s.type {
-        case .quitApp, .clearBrowserCache, .clearTmpFiles:
+        case .quitApp, .clearBrowserCache, .emptyTrash:
             return s.estimatedSavingMB >= 1
         default:
             return false
@@ -785,6 +794,8 @@ struct StorageTabView: View {
     @State private var cleanupMessage: String?
     @State private var enableAutoFromNow = false
     // ストレージ文脈のおすすめ（アフィリ）＝外付けSSD等。空き容量の直下に表示
+    @AppStorage(AffiliateManager.recommendationsEnabledKey)
+    private var showAffiliateRecommendations = AffiliateManager.recommendationsEnabledByDefault
     @State private var affiliateRecs: [AffiliateRecommendation] = []
     // iCloud Drive のローカル実体サイズ（退避で空けられる見込み量）と退避中フラグ
     @State private var iCloudLocalMB: Double = 0
@@ -927,18 +938,21 @@ struct StorageTabView: View {
         }
         }
         // 表示時と、削除で空きが変わった時に「〇〇GB空き」を即更新する
-        .onAppear {
+        .task(id: showAffiliateRecommendations) {
             analyzer.storageInfo = analyzer.getStorageInfo()
-            // ストレージ文脈のおすすめ（外付けSSD等）を空き容量の直下に表示
-            affiliateRecs = AffiliateManager.shared.getRecommendations(
-                memoryUsagePercent: 0,
-                storageFreeGB: analyzer.storageInfo.freeGB,
-                storageTotalGB: analyzer.storageInfo.totalGB
-            ).filter { $0.category == .storage }
+            refreshAffiliateRecommendations()
         }
         .onChange(of: diskGuard.lastAutoCleanSummary) { _ in
             analyzer.storageInfo = analyzer.getStorageInfo()
         }
+    }
+
+    private func refreshAffiliateRecommendations() {
+        affiliateRecs = AffiliateManager.shared.getRecommendations(
+            memoryUsagePercent: 0,
+            storageFreeGB: analyzer.storageInfo.freeGB,
+            storageTotalGB: analyzer.storageInfo.totalGB
+        ).filter { $0.category == .storage }
     }
 
     // MARK: - ストレージ圧迫「安全に空ける」提案バナー
@@ -1178,24 +1192,28 @@ struct StorageTabView: View {
     // ストレージ文脈のおすすめ（アフィリ＝AffiliateManager・外付けSSD等）。空き容量の直下に分かりやすく表示
     @ViewBuilder
     private var storageAffiliateBanner: some View {
-        if !affiliateRecs.isEmpty {
+        if showAffiliateRecommendations && !affiliateRecs.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 5) {
                     Image(systemName: "externaldrive.badge.plus")
                         .font(.system(size: 11)).foregroundColor(.blue)
-                    Text("空きを増やす — おすすめ")
+                    Text(L10n.recommendations)
                         .font(.system(size: 11, weight: .semibold))
                     Spacer()
-                    Text("AD")
-                        .font(.system(size: 8, weight: .bold)).foregroundColor(.secondary)
+                    Text(L10n.affiliateLabel)
+                        .font(.caption2.weight(.semibold)).foregroundColor(.primary)
                         .padding(.horizontal, 4).padding(.vertical, 1)
                         .background(Color.gray.opacity(0.15)).cornerRadius(3)
                 }
+                Text(L10n.affiliateDisclosure)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
                 ForEach(affiliateRecs) { rec in
                     Button {
+                        guard AffiliateManager.recommendationsEnabled, let url = URL(string: rec.affiliateURL) else { return }
                         AffiliateManager.shared.trackClick(recommendation: rec)
                         AnalyticsService.shared.track("storage_affiliate_click", ["title": rec.title])
-                        if let url = URL(string: rec.affiliateURL) { NSWorkspace.shared.open(url) }
+                        NSWorkspace.shared.open(url)
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: rec.icon)
@@ -2115,7 +2133,8 @@ final class PopoverViewModel: ObservableObject {
         let count: Int
         let actionText: String   // 何をするか（例: "キャッシュを削除・一時ファイルを整理"）
         let lines: [String]      // 実行内容を1件1行で（例: "使っていないアプリを終了：Adobe Creative Cloud"）
-        let riskNote: String     // リスクがないことの一言（不安を取り除く）
+        let riskNote: String
+        let deletesFiles: Bool
         let estimatedMB: Double
         var estimatedFormatted: String {
             estimatedMB >= 1024 ? String(format: "%.1f GB", estimatedMB / 1024)
@@ -2126,7 +2145,7 @@ final class PopoverViewModel: ObservableObject {
     /// 現在の選択状態から、実行内容の予告を組み立てる（選択が無ければ nil）。
     /// 「何をするか」を人が読める動作名で並べ、あわせて安全性の一言を添える。
     var optimizePreview: OptimizePreview? {
-        let active = suggestions.filter { $0.detailItems.isEmpty || $0.detailItems.contains(where: \.isSelected) }
+        let active = suggestions.filter(\.hasSelectedTargets)
         guard !active.isEmpty else { return nil }
 
         var labels: [String] = []
@@ -2157,20 +2176,24 @@ final class PopoverViewModel: ObservableObject {
             actionText = labels.joined(separator: "・")
         }
 
-        // 安全性の一言（アプリ終了/タブを閉じる時は「開き直せる」ことを、キャッシュ系は「自動で作り直される」ことを伝える）
-        let riskNote: String
-        if hasQuit && hasTab {
-            riskNote = "閉じたアプリ・タブは開き直せます。ファイルは削除しません。"
-        } else if hasQuit {
-            riskNote = "終了したアプリは開き直せます。ファイルは消えません（未保存の作業だけご確認を）。"
-        } else if hasTab {
-            riskNote = "閉じたタブは開き直せます。データは削除しません。"
-        } else {
-            riskNote = "キャッシュ等は使う時に自動で作り直されます。写真・書類・アプリは対象外です。"
-        }
+        let clearsBrowserCache = active.contains { $0.type == .clearBrowserCache }
+        let emptiesTrash = active.contains { $0.type == .emptyTrash }
+        let deletesFiles = clearsBrowserCache || emptiesTrash
+        var riskNotes: [String] = []
+        if clearsBrowserCache { riskNotes.append(L10n.browserCacheDeletionNote) }
+        if emptiesTrash { riskNotes.append(L10n.emptyTrashWarning) }
+        if hasQuit { riskNotes.append(L10n.quitSaveWorkNote) }
+        if hasTab { riskNotes.append(L10n.closedTabsNote) }
 
         let checkedCount = active.reduce(0) { $0 + ($1.detailItems.isEmpty ? 1 : $1.detailItems.filter(\.isSelected).count) }
-        return OptimizePreview(count: checkedCount, actionText: actionText, lines: lines, riskNote: riskNote, estimatedMB: est)
+        return OptimizePreview(
+            count: checkedCount,
+            actionText: actionText,
+            lines: lines,
+            riskNote: riskNotes.joined(separator: " "),
+            deletesFiles: deletesFiles,
+            estimatedMB: est
+        )
     }
 
     /// 予告に出す、人が読める動作名（短い動詞句）。
@@ -2182,20 +2205,17 @@ final class PopoverViewModel: ObservableObject {
         case .restartApp: return "メモリが膨らんだアプリを再起動"
         case .swapWarning: return "選んだアプリを終了"
         case .disableLoginItem: return "ログイン項目を見直し"
-        case .purgeRAM: return "メモリのキャッシュを解放"
-        case .clearCache, .clearBrowserCache: return "キャッシュを削除"
-        case .clearTmpFiles: return "一時ファイルを削除"
-        case .flushDNS: return "DNSキャッシュを更新"
+        case .reviewChromeExtensions: return s.title
+        case .clearBrowserCache: return "キャッシュを削除"
+        case .emptyTrash: return L10n.suggestEmptyTrash
         case .flushFontCache: return "フォントキャッシュを再構築"
-        default: return "不要データを整理"
         }
     }
 
     /// 予告の1行：「動作：対象」（対象はチェックされた子項目の名前。多い時は2件＋ほかN件）
     static func previewLine(for s: OptimizationSuggestion) -> String {
         let action = previewActionName(for: s)
-        // DNS/フォントは子項目名が動作名の言い換えなので対象名を付けない
-        if s.type == .flushDNS || s.type == .flushFontCache { return action }
+        if s.type == .flushFontCache || s.type == .emptyTrash { return action }
         let names = s.detailItems.filter(\.isSelected).map {
             $0.name.replacingOccurrences(of: " のメモリ使用量", with: "")
         }
@@ -2207,7 +2227,7 @@ final class PopoverViewModel: ObservableObject {
     /// 見込み量に含めるか。実際に空きとして残る操作だけを数える（盛らない）。
     static func contributesToEstimate(_ s: OptimizationSuggestion) -> Bool {
         switch s.type {
-        case .restartApp, .flushDNS, .flushFontCache, .disableLoginItem, .purgeRAM: return false
+        case .restartApp, .flushFontCache, .disableLoginItem: return false
         default: return true
         }
     }
@@ -2219,11 +2239,10 @@ final class PopoverViewModel: ObservableObject {
         case .closeSafariTab: return "Safariの重いタブを閉じる"
         case .quitApp: return "\(s.title) を終了"
         case .quitHeavyApp: return "選んだアプリを終了"
-        case .purgeRAM: return "RAMキャッシュをパージ"
-        case .clearCache, .clearBrowserCache: return "キャッシュを削除"
-        case .flushDNS: return "DNSキャッシュをフラッシュ"
+        case .reviewChromeExtensions: return s.title
+        case .clearBrowserCache: return "キャッシュを削除"
         case .flushFontCache: return "フォントキャッシュをクリア"
-        case .clearTmpFiles: return "一時ファイルを削除"
+        case .emptyTrash: return L10n.suggestEmptyTrash
         default: return "\(s.title) を実行"
         }
     }
@@ -2272,7 +2291,7 @@ final class PopoverViewModel: ObservableObject {
         }
 
         // 実行対象＝選択ありの候補のみ
-        let toExecute = suggestions.filter { $0.detailItems.isEmpty || $0.detailItems.contains(where: \.isSelected) }
+        let toExecute = suggestions.filter(\.hasSelectedTargets)
         let executedTypes = Set(toExecute.map(\.type))
 
         // 手動で選ばれたアプリを学習対象として確実に作成してから、受諾履歴を記録する。

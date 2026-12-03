@@ -267,7 +267,7 @@ struct L10n {
 
     static var deepDiagnosis: String {
         switch current {
-        case .japanese: return "Deep Diagnosis"
+        case .japanese: return "詳細診断"
         case .english: return "Deep Diagnosis"
         case .chinese: return "深度诊断"
         }
@@ -1148,9 +1148,9 @@ struct L10n {
 
     static var proMoreValueDesc: String {
         switch current {
-        case .japanese: return "AIチャット・無制限診断・自動最適化"
-        case .english: return "AI chat, unlimited diagnosis, auto optimization"
-        case .chinese: return "AI 聊天・无限诊断・自动优化"
+        case .japanese: return "自動最適化・自動ディスクガード・長期履歴と推移・週次レポートの詳細"
+        case .english: return "Auto optimization, automatic disk guard, long-term history and trends, and detailed weekly reports"
+        case .chinese: return "自动优化、自动磁盘防护、长期历史与趋势、详细周报"
         }
     }
 
@@ -1511,9 +1511,9 @@ struct L10n {
 
     static var featureAutoGuardReport: String {
         switch current {
-        case .japanese: return "自動ディスクガード・詳細履歴レポート"
-        case .english: return "Automatic disk guard & full history reports"
-        case .chinese: return "自动磁盘保护・完整历史报告"
+        case .japanese: return "自動ディスクガード・長期履歴と週次レポートの詳細"
+        case .english: return "Automatic disk guard, long-term history & detailed weekly reports"
+        case .chinese: return "自动磁盘防护、长期历史与详细周报"
         }
     }
 
@@ -1946,9 +1946,129 @@ struct L10n {
 
     static var aboutDescription: String {
         switch current {
-        case .japanese: return "AIがあなたのMacのメモリとストレージを賢く最適化します。\n11種類のAI分析で、使用パターンを学習してより適切な提案を行います。"
-        case .english: return "AI intelligently optimizes your Mac's memory and storage.\nWith 11 types of AI analysis, it learns your usage patterns to make better suggestions."
-        case .chinese: return "AI 智能优化你的 Mac 内存和存储。\n通过 11 种 AI 分析，学习你的使用模式以提供更合适的建议。"
+        case .japanese: return "Macのメモリ負荷とストレージの使用状況を測定し、実測値に基づいて対処法を提案します。"
+        case .english: return "Measures memory pressure and storage usage on your Mac and suggests actions based on the results."
+        case .chinese: return "测量 Mac 的内存压力和存储使用情况，并根据实测结果提供建议。"
+        }
+    }
+
+    static var updateAutomaticCheck: String {
+        switch current {
+        case .japanese: return "アップデートを自動確認"
+        case .english: return "Check for updates automatically"
+        case .chinese: return "自动检查更新"
+        }
+    }
+
+    static var updateCheckButton: String {
+        switch current {
+        case .japanese: return "アップデートを確認"
+        case .english: return "Check for Updates"
+        case .chinese: return "检查更新"
+        }
+    }
+
+    static var updateReleasesPage: String {
+        switch current {
+        case .japanese: return "公式リリースページ"
+        case .english: return "Official Release Page"
+        case .chinese: return "官方发布页面"
+        }
+    }
+
+    static var updateSettingsNote: String {
+        switch current {
+        case .japanese: return "新しいバージョンは、公式リリースページからダウンロードして手動でインストールできます。"
+        case .english: return "Download and install new versions from the official release page."
+        case .chinese: return "请从官方发布页面下载并手动安装新版本。"
+        }
+    }
+
+    static var updateChecking: String {
+        switch current {
+        case .japanese: return "確認中…"
+        case .english: return "Checking for updates…"
+        case .chinese: return "正在检查更新…"
+        }
+    }
+
+    static var updateCheckFailed: String {
+        switch current {
+        case .japanese: return "更新情報を取得できませんでした。しばらくしてから再試行してください。"
+        case .english: return "Could not check for updates. Try again in a moment."
+        case .chinese: return "无法检查更新。请稍后重试。"
+        }
+    }
+
+    static var updateNotificationBody: String {
+        switch current {
+        case .japanese: return "設定の「情報」から公式リリースページを開けます。"
+        case .english: return "Open the official release page from Settings → About."
+        case .chinese: return "可在「设置 → 关于」中打开官方发布页面。"
+        }
+    }
+
+    static func updateCurrent(_ version: String) -> String {
+        switch current {
+        case .japanese: return "最新版を使用中です（v\(version)）。"
+        case .english: return "You’re using the latest version (v\(version))."
+        case .chinese: return "你正在使用最新版本（v\(version)）。"
+        }
+    }
+
+    static func updateAvailable(_ version: String) -> String {
+        switch current {
+        case .japanese: return "新しいバージョン v\(version) があります。"
+        case .english: return "Version v\(version) is available."
+        case .chinese: return "新版本 v\(version) 已发布。"
+        }
+    }
+
+    static var showAffiliateRecommendations: String {
+        switch current {
+        case .japanese: return "おすすめ製品（PR）を表示"
+        case .english: return "Show product recommendations (ads)"
+        case .chinese: return "显示产品推荐（广告）"
+        }
+    }
+
+    static var affiliateLabel: String {
+        switch current {
+        case .japanese: return "PR / 広告"
+        case .english: return "Advertisement"
+        case .chinese: return "推广 / 广告"
+        }
+    }
+
+    static var affiliateDisclosure: String {
+        switch current {
+        case .japanese: return "一部のリンクから購入すると、開発者が紹介料を受け取る場合があります。"
+        case .english: return "The developer may earn a commission on purchases made through some links."
+        case .chinese: return "通过部分链接购买时，开发者可能会获得佣金。"
+        }
+    }
+
+    static var affiliateStorageLink: String {
+        switch current {
+        case .japanese: return "外付けSSDを見る"
+        case .english: return "Browse external SSDs"
+        case .chinese: return "查看外置 SSD"
+        }
+    }
+
+    static var advancedSettings: String {
+        switch current {
+        case .japanese: return "上級者向け"
+        case .english: return "Advanced"
+        case .chinese: return "高级"
+        }
+    }
+
+    static var ramPurgeNote: String {
+        switch current {
+        case .japanese: return "RAMパージの効果は一時的です。通常のMacの利用では不要です。"
+        case .english: return "The effects of purging RAM are temporary. It is generally unnecessary for normal Mac use."
+        case .chinese: return "清理 RAM 的效果是暂时的，日常使用 Mac 通常无需执行。"
         }
     }
 
@@ -2314,14 +2434,6 @@ struct L10n {
     }
 
     // MARK: - Diagnosis Fix Action (localized button labels)
-    static var fixPurgeRAM: String {
-        switch current {
-        case .japanese: return "RAMパージ実行"
-        case .english: return "Purge RAM"
-        case .chinese: return "清理 RAM"
-        }
-    }
-
     static var fixQuitApp: String {
         switch current {
         case .japanese: return "アプリを終了"
@@ -2526,19 +2638,59 @@ struct L10n {
         }
     }
 
-    static var suggestClearTmpFiles: String {
+    static var suggestEmptyTrash: String {
         switch current {
-        case .japanese: return "一時ファイルを削除"
-        case .english: return "Delete temporary files"
-        case .chinese: return "删除临时文件"
+        case .japanese: return "ゴミ箱を空にする"
+        case .english: return "Empty Trash"
+        case .chinese: return "清空废纸篓"
         }
     }
 
-    static var suggestClearDNSCache: String {
+    static var emptyTrashWarning: String {
         switch current {
-        case .japanese: return "DNSキャッシュをクリア"
-        case .english: return "Clear DNS cache"
-        case .chinese: return "清除 DNS 缓存"
+        case .japanese: return "ゴミ箱のファイルを完全に削除します。この操作は取り消せません。"
+        case .english: return "Files in the Trash will be permanently deleted. This cannot be undone."
+        case .chinese: return "废纸篓中的文件将被永久删除，此操作无法撤销。"
+        }
+    }
+
+    static var suggestFlushFontCache: String {
+        switch current {
+        case .japanese: return "フォントの表示不具合に対処する"
+        case .english: return "Troubleshoot font display"
+        case .chinese: return "排查字体显示问题"
+        }
+    }
+
+    static var flushFontCacheDescription: String {
+        switch current {
+        case .japanese: return "メモリ上のフォントキャッシュを更新します。"
+        case .english: return "Refreshes the in-memory font cache."
+        case .chinese: return "刷新内存中的字体缓存。"
+        }
+    }
+
+    static var browserCacheDeletionNote: String {
+        switch current {
+        case .japanese: return "選択したブラウザのキャッシュファイルを削除します。必要に応じて再作成されます。"
+        case .english: return "Selected browsers’ cache files will be deleted. The browsers will recreate them as needed."
+        case .chinese: return "所选浏览器的缓存文件将被删除，浏览器会按需重新生成。"
+        }
+    }
+
+    static var quitSaveWorkNote: String {
+        switch current {
+        case .japanese: return "アプリを閉じる前に作業を保存してください。"
+        case .english: return "Save your work before apps close."
+        case .chinese: return "请在应用关闭前保存工作。"
+        }
+    }
+
+    static var closedTabsNote: String {
+        switch current {
+        case .japanese: return "タブを閉じる前に入力中の内容を確認してください。"
+        case .english: return "Check any unsaved input before tabs close."
+        case .chinese: return "请在标签页关闭前检查尚未保存的输入。"
         }
     }
 

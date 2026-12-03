@@ -82,7 +82,10 @@ final class PatternLearner: ObservableObject {
         processes: [ProcessMemoryInfo],
         systemMemory: SystemMemoryInfo
     ) -> [OptimizationSuggestion] {
-        let idleApps = getIdleApps(currentProcesses: processes)
+        let apps = ProcessMonitor.aggregateByApp(processes).filter {
+            $0.isRegularApplication && $0.id != getpid() && !ProcessMonitor.isTerminal($0.bundleIdentifier)
+        }
+        let idleApps = getIdleApps(currentProcesses: apps)
         let optimizer = MemoryOptimizer()
 
         return idleApps.prefix(5).map { app, confidence in
@@ -93,7 +96,7 @@ final class PatternLearner: ObservableObject {
                 description: "\(app.memoryFormatted) 使用中。学習データに基づき、現在は使用されていない可能性が高いです。",
                 estimatedSavingMB: app.memoryMB,
                 action: { _ in
-                    ActionOutcome(succeeded: optimizer.quitApp(name: app.name))
+                    await optimizer.quitApps([app])
                 }
             )
         }

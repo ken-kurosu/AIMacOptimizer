@@ -5,12 +5,13 @@ class NotificationService {
     static let shared = NotificationService()
     
     private let defaults = UserDefaults.standard
-    private let lastNotificationTimestamps = NSMutableDictionary()
+    private var memoryAlerts = MemoryAlertTracker()
+    static let memoryCategory = "MEMORY_PRESSURE"
+    static let diskCategory = "DISK_PRESSURE"
     private let notificationCooldownInterval: TimeInterval = 2 * 60 * 60 // 2 hours（頻繁な通知を避ける）
     
     // UserDefaults keys
     private let enableNotificationsKey = "enableNotifications"
-    private let notifyThresholdKey = "notifyThreshold"
     private let lastMemoryAlertKey = "lastMemoryAlertTimestamp"
     private let lastDiskAlertKey = "lastDiskAlertTimestamp"
     
@@ -23,9 +24,6 @@ class NotificationService {
     private func setupDefaults() {
         if defaults.object(forKey: enableNotificationsKey) == nil {
             defaults.set(true, forKey: enableNotificationsKey)
-        }
-        if defaults.object(forKey: notifyThresholdKey) == nil {
-            defaults.set(80, forKey: notifyThresholdKey)
         }
     }
     
@@ -82,47 +80,30 @@ class NotificationService {
         }
     }
 
-    func checkAndNotify(memory: SystemMemoryInfo, diskFreeGB: Double) {
-        let notificationsEnabled = defaults.bool(forKey: enableNotificationsKey)
-        guard notificationsEnabled else { return }
-        
-        let threshold = defaults.double(forKey: notifyThresholdKey)
-        let actualThreshold = threshold > 0 ? threshold : 80
-        
-        checkMemoryAlert(memory: memory, threshold: actualThreshold)
-        checkDiskAlert(diskFreeGB: diskFreeGB)
-    }
-    
-    // MARK: - Private Methods
-    
-    private func checkMemoryAlert(memory: SystemMemoryInfo, threshold: Double) {
-        // 高使用率だけでは通知しない。黄/赤の圧迫と直近のswap入出力が揃った場合だけ通知する。
-        guard MemoryPressurePolicy.shouldAct(memory: memory, usageThreshold: threshold) else { return }
-        
-        if shouldSendNotification(type: "memory") {
-            let title = L10n.notifyMemoryTitle
-            let body = L10n.notifyMemoryBody(percent: Int(memory.usagePercent))
-            let suggestion = L10n.notifyMemorySuggestion
-            
-            sendNotification(title: title, body: body, suggestion: suggestion)
-            updateNotificationTimestamp(type: "memory")
+    /// Called from the live memory sampler. Enumerate apps only when delivering an alert.
+    @MainActor
+    func observeMemory(_ memory: SystemMemoryInfo, culprit: () -> ProcessMemoryInfo?) {
+        guard defaults.bool(forKey: enableNotificationsKey) else {
+            memoryAlerts = MemoryAlertTracker()
+            return
         }
+        guard let reason = memoryAlerts.observe(memory, uptime: ProcessInfo.processInfo.systemUptime),
+              shouldSendNotification(type: "memory") else { return }
+        let body = L10n.phase1AlertBody(reason, memory: memory, culprit: culprit())
+        sendNotification(title: L10n.notifyMemoryTitle, body: body, suggestion: L10n.phase1OpenMemory,
+                         category: Self.memoryCategory)
+        updateNotificationTimestamp(type: "memory")
     }
-    
-    private func checkDiskAlert(diskFreeGB: Double) {
-        let freeSpaceThreshold: Double = 10.0 // GB
-        guard diskFreeGB < freeSpaceThreshold else { return }
-        
-        if shouldSendNotification(type: "disk") {
-            let title = L10n.notifyDiskTitle
-            let body = L10n.notifyDiskBody(freeGB: String(format: "%.1f", diskFreeGB))
-            let suggestion = L10n.notifyDiskSuggestion
-            
-            sendNotification(title: title, body: body, suggestion: suggestion)
-            updateNotificationTimestamp(type: "disk")
-        }
+
+    func checkDiskAlert(diskFreeGB: Double) {
+        guard defaults.bool(forKey: enableNotificationsKey), diskFreeGB < 10,
+              shouldSendNotification(type: "disk") else { return }
+        sendNotification(title: L10n.notifyDiskTitle,
+                         body: L10n.notifyDiskBody(freeGB: String(format: "%.1f", diskFreeGB)),
+                         suggestion: L10n.notifyDiskSuggestion, category: Self.diskCategory)
+        updateNotificationTimestamp(type: "disk")
     }
-    
+
     private func shouldSendNotification(type: String) -> Bool {
         let key = type == "memory" ? lastMemoryAlertKey : lastDiskAlertKey
         guard let lastTimestamp = defaults.object(forKey: key) as? TimeInterval else {
@@ -138,7 +119,7 @@ class NotificationService {
         defaults.set(Date().timeIntervalSince1970, forKey: key)
     }
     
-    private func sendNotification(title: String, body: String, suggestion: String) {
+    private func sendNotification(title: String, body: String, suggestion: String, category: String) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
@@ -149,6 +130,7 @@ class NotificationService {
 
         // Add subtitle with the suggestion
         content.subtitle = suggestion
+        content.categoryIdentifier = category
         
         // Create a unique identifier for this notification
         let identifier = UUID().uuidString

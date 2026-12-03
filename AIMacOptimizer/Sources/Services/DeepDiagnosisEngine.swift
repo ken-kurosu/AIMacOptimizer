@@ -95,17 +95,23 @@ final class DeepDiagnosisEngine: ObservableObject {
 
         case .quitApp:
             let appName = finding.fixTarget
-            // pid があれば pid 指定で確実に終了（ヘルパー等 localizedName で引けないプロセスにも対応）
-            if let pidStr = finding.rawData["pid"], let pid = Int32(pidStr) {
-                if let app = NSRunningApplication(processIdentifier: pid) {
-                    let ok = app.terminate()
-                    return audited(ok ? "\(appName) を終了しました。" : "\(appName) の終了に失敗しました。手動で終了してください。", succeeded: ok)
-                }
-                let ok = kill(pid, SIGTERM) == 0
-                return audited(ok ? "\(appName) を終了しました。" : "\(appName) の終了に失敗しました。手動で終了してください。", succeeded: ok)
+            let repair = OptimizationSuggestion(type: .quitApp, title: appName, description: "",
+                                                estimatedSavingMB: 0) { [optimizer] _ in
+                let outcome = await optimizer.terminate(finding.processIdentity, name: appName,
+                                                        allowCommandLine: finding.category == .cpu)
+                return .init(targets: [outcome])
             }
-            let success = optimizer.quitApp(name: appName)
-            return audited(success ? "\(appName) を終了しました。" : "\(appName) の終了に失敗しました。手動で終了してください。", succeeded: success)
+            let execution = await optimizer.executeOptimizations([repair], source: "diagnosis")
+            let outcome = execution?.memoryRun?.actions.first?.targets.first
+            let status = outcome?.status ?? .failed
+            let message: String
+            switch status {
+            case .completed: message = "\(appName) の終了を確認しました。"
+            case .requested: message = "\(appName) に終了要求を送信しました。保存確認等で待機中です。"
+            case .skipped: message = "\(appName) をスキップしました。診断を実行し直して現在の対象を確認してください。"
+            case .failed: message = "\(appName) の終了要求に失敗しました。"
+            }
+            return message
 
         case .clearCache:
             let path = finding.fixTarget
@@ -231,9 +237,12 @@ final class DeepDiagnosisEngine: ObservableObject {
 
         // 一時的なスパイクを異常扱いしないよう、複数回で継続したプロセスだけを採用する。
         let highCPU = await getPersistentlyHighCPUProcesses()
-        for (pid, name, cpu) in highCPU {
+        for (identity, name, cpu) in highCPU {
+            let pid = identity.pid
             let exp = ProcessCatalog.explain(name: name, pid: pid)
-            let suggestion = exp.quitRecommended
+            let canQuit = exp.quitRecommended && pid != getpid()
+                && (NSRunningApplication(processIdentifier: pid) != nil || ProcessIdentity.supportsVerifiedSignal)
+            let suggestion = canQuit
                 ? "不要であれば終了するとCPU負荷が軽減されます。終了前に「詳細を確認」でこのプロセスが何か・終了リスクをご確認ください。"
                 : "システム/重要プロセスのため終了は推奨しません。「詳細を確認」で内容と理由をご確認ください。"
             findings.append(DiagnosisFinding(
@@ -242,8 +251,8 @@ final class DeepDiagnosisEngine: ObservableObject {
                 detail: "このプロセスがCPUを大量に消費しています。",
                 suggestion: suggestion,
                 // 終了を提案してよいプロセスのみ自動修復対象（高リスクなので個別承認になる）
-                isAutoFixable: exp.quitRecommended,
-                fixAction: exp.quitRecommended ? .quitApp : .none,
+                isAutoFixable: canQuit,
+                fixAction: canQuit ? .quitApp : .none,
                 fixTarget: name,
                 rawData: [
                     "process": name,
@@ -252,7 +261,7 @@ final class DeepDiagnosisEngine: ObservableObject {
                     "what": exp.whatItIs,
                     "risk": exp.risk.label,
                     "risk_detail": exp.riskDetail
-                ]
+                ], processIdentity: canQuit ? identity : nil
             ))
         }
 
@@ -267,9 +276,8 @@ final class DeepDiagnosisEngine: ObservableObject {
         _ = processMonitor.sampleMemory()
         try? await Task.sleep(nanoseconds: 400_000_000)
         let mem = processMonitor.sampleMemory()
-        let pressureHasPaging = mem.pressureLevel != .green && mem.hasRecentSwapActivity
 
-        if mem.pressureLevel == .red && pressureHasPaging {
+        if mem.pressureLevel == .red {
             findings.append(DiagnosisFinding(
                 category: .memory, severity: .critical,
                 title: "メモリプレッシャーが赤",
@@ -282,7 +290,7 @@ final class DeepDiagnosisEngine: ObservableObject {
                           "swap_in_mb_s": String(format: "%.3f", mem.swapInsMBPerSecond),
                           "swap_out_mb_s": String(format: "%.3f", mem.swapOutsMBPerSecond)]
             ))
-        } else if mem.pressureLevel == .yellow && pressureHasPaging {
+        } else if mem.pressureLevel == .yellow {
             findings.append(DiagnosisFinding(
                 category: .memory, severity: .warning,
                 title: "メモリプレッシャーが黄",
@@ -306,7 +314,7 @@ final class DeepDiagnosisEngine: ObservableObject {
         }
 
         // swapの総使用量は過去の圧迫でも残るため、現在のpagingが無ければ警告にしない。
-        if mem.swapUsedMB > 2048 && !pressureHasPaging {
+        if mem.swapUsedMB > 2048 && mem.pressureLevel == .green && !mem.hasRecentSwapActivity {
             findings.append(DiagnosisFinding(
                 category: .memory, severity: .info,
                 title: "Swap使用履歴あり（現在の圧迫なし）",
@@ -320,15 +328,16 @@ final class DeepDiagnosisEngine: ObservableObject {
         let leakThreshold = max(800, mem.totalMB * 0.08)
         let growingProcesses = await getGrowingMemoryProcesses()
         for growth in growingProcesses where growth.latest.memoryMB > leakThreshold && !growth.latest.isSystemProcess {
+            let canQuit = growth.latest.isRegularApplication && growth.latest.id != getpid()
             let samples = growth.samples.map { String(format: "%.0f", $0) }.joined(separator: " → ")
                 findings.append(DiagnosisFinding(
                     category: .memory, severity: .warning,
                     title: "\(growth.latest.name) のメモリが継続増加",
                     detail: "3回の計測で \(samples) MB と連続して増加しました。",
                     suggestion: "作業を保存した上で、増加が続く場合のみアプリの再起動を検討してください。",
-                    isAutoFixable: true, fixAction: .quitApp, fixTarget: growth.latest.name,
-                    rawData: ["process": growth.latest.name,
-                              "memory_samples_mb": samples]
+                    isAutoFixable: canQuit, fixAction: canQuit ? .quitApp : .none, fixTarget: growth.latest.name,
+                    rawData: ["process": growth.latest.name, "memory_samples_mb": samples],
+                    processIdentity: growth.latest.identity
                 ))
         }
 
@@ -803,7 +812,8 @@ final class DeepDiagnosisEngine: ObservableObject {
     }
 
     /// Get processes using high CPU via ps command
-    private func getHighCPUProcesses() -> [(pid: Int32, name: String, cpu: Double)] {
+    private func getHighCPUProcesses() -> [(identity: ProcessIdentity, name: String, cpu: Double)] {
+        let sampledAt = Date().timeIntervalSince1970
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/ps")
         // -c: 実行ファイル名のみ（フルパスではないので16文字切り詰めが起きない）
@@ -816,15 +826,16 @@ final class DeepDiagnosisEngine: ObservableObject {
 
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             return []
         }
 
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return [] }
         guard let output = String(data: data, encoding: .utf8) else { return [] }
 
-        var results: [(pid: Int32, name: String, cpu: Double)] = []
+        var results: [(identity: ProcessIdentity, name: String, cpu: Double)] = []
         for line in output.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { continue }
@@ -837,31 +848,34 @@ final class DeepDiagnosisEngine: ObservableObject {
                   cpu > 15 else { continue }
 
             let name = tokens[2...].joined(separator: " ")
-            results.append((pid, name, cpu))
+            guard let identity = ProcessIdentity.read(pid),
+                  Double(identity.startedSeconds) + Double(identity.startedMicroseconds) / 1_000_000 < sampledAt,
+                  (identity.executablePath as NSString).lastPathComponent == name else { continue }
+            results.append((identity, name, cpu))
         }
 
         return Array(results.prefix(10))
     }
 
     /// 3回中2回以上で15%を超え、全サンプル平均でも15%を超えたプロセスだけを返す。
-    private func getPersistentlyHighCPUProcesses() async -> [(pid: Int32, name: String, cpu: Double)] {
+    private func getPersistentlyHighCPUProcesses() async -> [(identity: ProcessIdentity, name: String, cpu: Double)] {
         let sampleCount = 3
-        var totals: [Int32: (name: String, total: Double, highHits: Int)] = [:]
+        var totals: [ProcessIdentity: (name: String, total: Double, highHits: Int)] = [:]
 
         for index in 0..<sampleCount {
             for sample in getHighCPUProcesses() {
-                let previous = totals[sample.pid] ?? (sample.name, 0, 0)
-                totals[sample.pid] = (sample.name, previous.total + sample.cpu, previous.highHits + 1)
+                let previous = totals[sample.identity] ?? (sample.name, 0, 0)
+                totals[sample.identity] = (sample.name, previous.total + sample.cpu, previous.highHits + 1)
             }
             if index < sampleCount - 1 {
                 try? await Task.sleep(nanoseconds: 350_000_000)
             }
         }
 
-        return totals.compactMap { pid, value in
+        return totals.compactMap { identity, value in
             let average = value.total / Double(sampleCount)
             guard value.highHits >= 2, average > 15 else { return nil }
-            return (pid: pid, name: value.name, cpu: average)
+            return (identity: identity, name: value.name, cpu: average)
         }
         .sorted { $0.cpu > $1.cpu }
         .prefix(10)
@@ -870,18 +884,20 @@ final class DeepDiagnosisEngine: ObservableObject {
 
     /// 同一アプリを3点計測し、各区間で増加し、合計64MB以上かつ10%以上増えたものだけを返す。
     private func getGrowingMemoryProcesses() async -> [(latest: ProcessMemoryInfo, samples: [Double])] {
-        var samples: [[String: ProcessMemoryInfo]] = []
+        var samples: [[ProcessIdentity: ProcessMemoryInfo]] = []
         for index in 0..<3 {
             let current = processMonitor.fetchTopProcessesOnce()
-            samples.append(Dictionary(uniqueKeysWithValues: current.map { ($0.name, $0) }))
+            samples.append(Dictionary(uniqueKeysWithValues: current.compactMap { process in
+                process.identity.map { ($0, process) }
+            }))
             if index < 2 {
                 try? await Task.sleep(nanoseconds: 350_000_000)
             }
         }
 
         guard samples.count == 3 else { return [] }
-        return samples[2].compactMap { name, latest in
-            guard let first = samples[0][name], let second = samples[1][name] else { return nil }
+        return samples[2].compactMap { identity, latest in
+            guard let first = samples[0][identity], let second = samples[1][identity] else { return nil }
             let values = [first.memoryMB, second.memoryMB, latest.memoryMB]
             guard values[1] > values[0], values[2] > values[1] else { return nil }
             let totalGrowth = values[2] - values[0]

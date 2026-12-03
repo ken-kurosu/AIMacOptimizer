@@ -6,6 +6,13 @@ final class PopoverNavigation: ObservableObject {
     static let shared = PopoverNavigation()
     /// 表示したいタブ(0=メモリ,1=ストレージ,2=診断,3=ツール)。処理後 nil に戻す
     @Published var requestedTab: Int?
+    @Published private(set) var memoryBoardRequest = UUID()
+
+    func openMemoryBoard() {
+        requestedTab = 0
+        memoryBoardRequest = UUID()
+    }
+
     private init() {}
 }
 
@@ -16,6 +23,7 @@ struct PopoverView: View {
     @StateObject private var diagnosisEngine: DeepDiagnosisEngine
     @StateObject private var chatService = AIChatService()
     @StateObject private var batteryMonitor = BatteryMonitor()
+    @StateObject private var memoryViewModel = PopoverViewModel()
     @ObservedObject private var popNav = PopoverNavigation.shared
     @State private var selectedTab = 0
     /// 「設定」タブはウィンドウを開くランチャーなので、実際に表示する内容タブは別管理（チラつき防止）
@@ -67,7 +75,7 @@ struct PopoverView: View {
                 }
 
                 if lastContentTab == 0 {
-                    MemoryTabView(monitor: monitor, license: license)
+                    MemoryTabView(monitor: monitor, viewModel: memoryViewModel)
                 } else if lastContentTab == 1 {
                     StorageTabView(license: license)
                 } else if lastContentTab == 3 {
@@ -87,6 +95,7 @@ struct PopoverView: View {
         // 通知タップ等でタブ指定が来たら切り替える（例: レポート通知→診断タブ）
         .onChange(of: popNav.requestedTab) { newValue in
             guard let t = newValue else { return }
+            showChat = false
             selectedTab = t
             lastContentTab = t
             popNav.requestedTab = nil
@@ -184,42 +193,45 @@ struct PopoverView: View {
 
 struct MemoryTabView: View {
     @ObservedObject var monitor: ProcessMonitor
-    @ObservedObject var license: LicenseManager
-    @StateObject private var viewModel = PopoverViewModel()
+    @ObservedObject var viewModel: PopoverViewModel
+    @ObservedObject private var navigation = PopoverNavigation.shared
     @AppStorage(AffiliateManager.recommendationsEnabledKey)
     private var showAffiliateRecommendations = AffiliateManager.recommendationsEnabledByDefault
     @State private var affiliateRecs: [AffiliateRecommendation] = []
     @State private var showAllProcesses = false
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                memoryGaugeSection
-                Divider()
-                processListSection
-                Divider()
-
-                if !viewModel.suggestions.isEmpty {
-                    suggestionsSection
+        ScrollViewReader { scroll in
+            ScrollView {
+                VStack(spacing: 0) {
+                    processListSection.id("memory-board")
                     Divider()
-                }
-
-                // おすすめ（アフィリ）はPro/Free問わず、推奨がある時だけ表示
-                if showAffiliateRecommendations && !affiliateRecs.isEmpty {
-                    affiliateBannerSection
+                    memoryGaugeSection
                     Divider()
-                }
+                    MemoryRunHistoryView().id("memory-history")
 
-                actionSection
+                    if !viewModel.suggestions.isEmpty {
+                        suggestionsSection
+                        Divider()
+                    }
+
+                    actionSection
+
+                    if showAffiliateRecommendations && !affiliateRecs.isEmpty {
+                        Divider()
+                        affiliateBannerSection
+                    }
+                }
+            }
+            .onReceive(navigation.$memoryBoardRequest.dropFirst()) { _ in
+                scroll.scrollTo("memory-board", anchor: .top)
+            }
+            .onReceive(viewModel.$completedRunID.dropFirst().receive(on: DispatchQueue.main)) { id in
+                guard id != nil else { return }
+                withAnimation { scroll.scrollTo("memory-history", anchor: .top) }
             }
         }
-        .task {
-            await viewModel.loadSuggestions(
-                systemMemory: monitor.systemMemory,
-                processes: monitor.topProcesses,
-                license: license
-            )
-        }
+        .task { await analyzeCurrentMemory() }
         .task(id: showAffiliateRecommendations) {
             guard showAffiliateRecommendations else {
                 affiliateRecs = []
@@ -232,6 +244,12 @@ struct MemoryTabView: View {
                 storageTotalGB: storageInfo.totalGB
             ).filter { $0.category != .storage }
         }
+    }
+
+    private func analyzeCurrentMemory() async {
+        let memory = monitor.systemMemory.totalMB > 0 ? monitor.systemMemory : monitor.sampleMemory()
+        let processes = monitor.processes.isEmpty ? monitor.getAllProcesses() : monitor.processes
+        await viewModel.loadSuggestions(systemMemory: memory, processes: processes)
     }
 
     // MARK: - Memory Gauge
@@ -270,12 +288,24 @@ struct MemoryTabView: View {
                 memoryDetail(L10n.swap, monitor.systemMemory.swapFormatted, .orange)
             }
             .font(.caption)
+
+            DisclosureGroup(L10n.memoryText("メモリの指標", "About these readings", "了解这些指标")) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L10n.phase1PressureHelp)
+                    Text(L10n.phase1SwapHelp)
+                    Text(L10n.phase1CompressedHelp)
+                    Text("\(L10n.phase1Compressed) \(L10n.memorySize(monitor.systemMemory.compressedMB))")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .foregroundColor(.secondary)
+            }
+            .font(.caption2)
         }
         .padding()
     }
 
     private var severityBadge: some View {
-        Text(monitor.systemMemory.severity.localizedName)
+        Text("\(L10n.phase1Pressure) · \(monitor.systemMemory.severity.localizedName)")
             .font(.caption)
             .fontWeight(.medium)
             .padding(.horizontal, 8)
@@ -300,32 +330,50 @@ struct MemoryTabView: View {
     // MARK: - Process List
 
     private var processListSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(L10n.topProcesses)
-                    .font(.subheadline)
-                    .fontWeight(.medium)
-                Spacer()
+        let processes = monitor.topProcesses.filter { !$0.isSystemProcess }
+        let uptime = MemoryOptimizer.bootTime.map { Date().timeIntervalSince1970 - Double($0) }
+            ?? ProcessInfo.processInfo.systemUptime
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(L10n.phase1Board)
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal)
+            if let main = processes.first {
+                Text(L10n.phase1Largest(main))
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal)
+                    .lineLimit(2)
             }
-            .padding(.horizontal)
-            .padding(.top, 8)
+            if SmartAdvisor.shouldSuggestMacRestart(swapMB: monitor.systemMemory.swapUsedMB, uptime: uptime) {
+                Text(L10n.phase1Restart(days: Int(uptime / 86_400), swap: monitor.systemMemory.swapFormatted))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal)
+            }
 
-            ForEach(showAllProcesses ? Array(monitor.topProcesses) : Array(monitor.topProcesses.prefix(8))) { process in
+            ForEach(showAllProcesses ? processes : Array(processes.prefix(4))) { process in
                 processRow(process)
             }
 
-            if monitor.topProcesses.count > 8 {
-                Button(action: { withAnimation(.easeInOut(duration: 0.2)) { showAllProcesses.toggle() } }) {
-                    Text(showAllProcesses ? L10n.showMore : L10n.showTopProcesses(count: monitor.topProcesses.count))
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.blue)
+            if processes.count > 4 {
+                Button(showAllProcesses ? L10n.memoryText("折りたたむ", "Show fewer", "收起")
+                       : L10n.showTopProcesses(count: processes.count)) {
+                    withAnimation(.easeInOut(duration: 0.2)) { showAllProcesses.toggle() }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.link)
+                .font(.caption2)
                 .padding(.horizontal)
-                .padding(.top, 2)
+            }
+            if (showAllProcesses ? processes : Array(processes.prefix(4))).contains(where: \.includesResidentFallback) {
+                Text(L10n.memoryText("※ 一部に常駐メモリ（RSS）を使用。共有メモリを含む場合があります。",
+                                     "* Some readings use RSS and may include shared memory.",
+                                     "※ 部分读数使用常驻内存（RSS），可能包含共享内存。"))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal)
             }
         }
-        .padding(.bottom, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 10)
     }
 
     private func processRow(_ process: ProcessMemoryInfo) -> some View {
@@ -334,9 +382,23 @@ struct MemoryTabView: View {
                 .fill(process.isSystemProcess ? Color.gray : Color.blue)
                 .frame(width: 8, height: 8)
 
-            Text(process.name)
-                .font(.caption)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(process.name)
+                    .font(.caption)
+                    .lineLimit(1)
+                if !process.relatedProcessNames.isEmpty {
+                    Text(process.relatedProcessNames.joined(separator: " + "))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .help(process.relatedProcessNames.joined(separator: ", "))
+                } else if let parent = process.parentName {
+                    Text(L10n.memoryText("親: \(parent)", "Parent: \(parent)", "父进程：\(parent)"))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
 
             Spacer()
 
@@ -350,10 +412,10 @@ struct MemoryTabView: View {
             }
             .frame(width: 60, height: 6)
 
-            Text(process.memoryFormatted)
+            Text(process.memoryFormatted + (process.includesResidentFallback ? "*" : ""))
                 .font(.caption2)
                 .foregroundColor(.secondary)
-                .frame(width: 50, alignment: .trailing)
+                .frame(width: 62, alignment: .trailing)
         }
         .padding(.horizontal)
         .padding(.vertical, 2)
@@ -377,7 +439,7 @@ struct MemoryTabView: View {
             .padding(.top, 8)
 
             // メモリ最適化提案は全ユーザー無制限（回数制限は撤廃）
-            ForEach(Array(viewModel.suggestions.prefix(8).enumerated()), id: \.element.id) { index, suggestion in
+            ForEach(Array(viewModel.suggestions.enumerated()), id: \.element.id) { index, suggestion in
                 SuggestionExpandableRow(
                     suggestion: $viewModel.suggestions[index]
                 )
@@ -465,6 +527,8 @@ struct MemoryTabView: View {
 
     private var actionSection: some View {
         VStack(spacing: 8) {
+            browserStatusSection
+
             // 実行する操作と、削除やアプリ終了の注意点を予告
             if !viewModel.isOptimizing, let preview = viewModel.optimizePreview {
                 VStack(alignment: .leading, spacing: 4) {
@@ -480,7 +544,9 @@ struct MemoryTabView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             if preview.estimatedMB >= 1 {
-                                Text("見込み 約\(preview.estimatedFormatted)（実際に空いた分は実行後に表示）")
+                                Text(L10n.memoryText("対象のディスク使用量 約\(preview.estimatedFormatted)",
+                                                     "Selected disk usage: about \(preview.estimatedFormatted)",
+                                                     "选择项目占用磁盘约 \(preview.estimatedFormatted)"))
                                     .font(.system(size: 9))
                                     .foregroundColor(.secondary)
                             }
@@ -508,7 +574,7 @@ struct MemoryTabView: View {
             }
 
             Button(action: {
-                Task { await viewModel.optimize(systemMemory: monitor.systemMemory, processes: monitor.topProcesses, license: license) }
+                Task { await viewModel.optimize(processes: monitor.processes) }
             }) {
                 HStack {
                     if viewModel.isOptimizing {
@@ -525,7 +591,7 @@ struct MemoryTabView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(.blue)
-            .disabled(viewModel.isOptimizing)
+            .disabled(viewModel.isOptimizing || viewModel.isAnalyzing || viewModel.optimizePreview == nil)
 
             // ② 実行中は「今どの処理をしているか」を1件ずつ実況（チェックが付いていく）
             if viewModel.isOptimizing, !viewModel.steps.isEmpty {
@@ -560,27 +626,6 @@ struct MemoryTabView: View {
                 .background(Color.blue.opacity(0.04))
                 .cornerRadius(8)
                 .transition(.opacity)
-            }
-
-            if let result = viewModel.lastResult {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("✅ " + optimizeResultMessage(result))
-                        .font(.caption)
-                        .foregroundColor(.green)
-                        .fixedSize(horizontal: false, vertical: true)
-                    // 解放MBだけだと効果が見えにくいので「何が起きたか」を実測で併記
-                    if let detail = optimizeResultDetail(result) {
-                        Text(detail)
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .onAppear {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
-                        withAnimation { viewModel.lastResult = nil }
-                    }
-                }
             }
 
             HStack {
@@ -618,42 +663,30 @@ struct MemoryTabView: View {
         return .blue
     }
 
-    /// RAM解放とディスク解放を分けて正直に表示する。
-    /// （キャッシュ/一時ファイル削除はディスクを空けるがRAMは増えないため、混同しない）
-    private func optimizeResultMessage(_ result: MemoryOptimizer.OptimizationResult) -> String {
-        func fmt(_ mb: Double) -> String {
-            mb >= 1024 ? String(format: "%.1f GB", mb / 1024) : String(format: "%.0f MB", mb)
-        }
-        var parts: [String] = []
-        if result.freedMB >= 1 { parts.append(L10n.memoryAmount(fmt(result.freedMB))) }
-        if result.freedDiskMB >= 1 { parts.append(L10n.diskAmount(fmt(result.freedDiskMB))) }
-        if parts.isEmpty {
-            // 何も解放・終了されず、圧迫もしていないなら「失敗」ではなく「良好」と正直に伝える
-            let nothingDone = result.quitAppCount == 0 && result.closedTabCount == 0
-            if nothingDone && monitor.systemMemory.pressureLevel == .green {
-                return L10n.optimizeHealthy
+    private var browserStatusSection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if viewModel.browserStates.values.contains(.permissionDenied) {
+                Text(L10n.memoryText("ブラウザタブの分析権限が未許可です。",
+                                     "Permission to analyze browser tabs is missing.",
+                                     "尚未授予分析浏览器标签页的权限。"))
+                    .foregroundColor(.orange)
+                Button(L10n.openAutomationSettings) { ChromeTabAnalyzer.openAutomationPreferences() }
+                    .buttonStyle(.link)
             }
-            // 実測の増分が誤差レベル（例: パージのみ）の場合は数値を断定しない
-            return L10n.optimizeDone
+            ForEach(TabBrowser.allCases, id: \.self) { browser in
+                if let state = viewModel.browserStates[browser] {
+                    Text("\(browser.name) · \(L10n.phase1BrowserState(state))")
+                        .foregroundColor(.secondary)
+                }
+            }
+            Button(viewModel.isAnalyzing ? L10n.analyzing
+                   : L10n.memoryText("候補を再分析", "Refresh suggestions", "重新分析建议")) {
+                Task { await analyzeCurrentMemory() }
+            }
+            .disabled(viewModel.isOptimizing || viewModel.isAnalyzing)
         }
-        return L10n.optimizeResult(parts.joined(separator: " ／ "))
-    }
-
-    /// 実行前後の実測から「何が起きたか」を1行にまとめる（意味のある項目だけ）。
-    private func optimizeResultDetail(_ result: MemoryOptimizer.OptimizationResult) -> String? {
-        func fmt(_ mb: Double) -> String {
-            mb >= 1024 ? String(format: "%.1f GB", mb / 1024) : String(format: "%.0f MB", mb)
-        }
-        var parts: [String] = []
-        let before = Int(result.usedPercentBefore.rounded())
-        let after = Int(result.usedPercentAfter.rounded())
-        if result.usedPercentBefore > 0, before > after {
-            parts.append(L10n.usedPercentChange(before, after))
-        }
-        if result.compressedFreedMB >= 1 { parts.append(L10n.compressedReduced(fmt(result.compressedFreedMB))) }
-        if result.quitAppCount > 0 { parts.append(L10n.appsQuitCount(result.quitAppCount)) }
-        if result.closedTabCount > 0 { parts.append(L10n.tabsClosedCount(result.closedTabCount)) }
-        return parts.isEmpty ? nil : parts.joined(separator: " ・ ")
+        .font(.caption2)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -689,7 +722,7 @@ struct SuggestionExpandableRow: View {
                     }
                     Spacer()
 
-                    if !suggestion.detailItems.isEmpty {
+                    if !suggestion.isInformational && !suggestion.detailItems.isEmpty {
                         Text("\(suggestion.detailItems.filter(\.isSelected).count)/\(suggestion.detailItems.count)")
                             .font(.system(size: 10))
                             .foregroundColor(.secondary)
@@ -709,7 +742,7 @@ struct SuggestionExpandableRow: View {
             if isExpanded && !suggestion.detailItems.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(suggestion.detailItems.enumerated()), id: \.element.id) { index, item in
-                        SuggestionDetailRow(item: $suggestion.detailItems[index])
+                        SuggestionDetailRow(item: $suggestion.detailItems[index], isSelectable: !suggestion.isInformational)
                     }
                 }
                 .padding(.leading, 28)
@@ -726,7 +759,7 @@ struct SuggestionExpandableRow: View {
     /// タブ/再起動/フォント/拡張/ログイン項目/Swap は予測が当てにならない or 情報提供のみのため数値を出さない。
     private func showsSavingEstimate(_ s: OptimizationSuggestion) -> Bool {
         switch s.type {
-        case .quitApp, .clearBrowserCache, .emptyTrash:
+        case .clearBrowserCache, .emptyTrash:
             return s.estimatedSavingMB >= 1
         default:
             return false
@@ -736,16 +769,16 @@ struct SuggestionExpandableRow: View {
 
 struct SuggestionDetailRow: View {
     @Binding var item: SuggestionDetailItem
+    var isSelectable = true
 
     var body: some View {
         HStack(spacing: 6) {
-            // Checkbox
-            Button(action: { item.isSelected.toggle() }) {
-                Image(systemName: item.isSelected ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 12))
-                    .foregroundColor(item.isSelected ? .blue : .gray)
+            if isSelectable {
+                Toggle(isOn: $item.isSelected) { Text(item.name) }
+                    .labelsHidden()
+                    .toggleStyle(.checkbox)
+                    .accessibilityLabel(item.name)
             }
-            .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
@@ -773,9 +806,11 @@ struct SuggestionDetailRow: View {
 
             Spacer()
 
-            Text(item.sizeFormatted)
-                .font(.system(size: 10))
-                .foregroundColor(.secondary)
+            if item.sizeMB > 0 {
+                Text(item.sizeFormatted)
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+            }
         }
         .padding(.vertical, 3)
     }
@@ -2117,7 +2152,9 @@ final class PopoverViewModel: ObservableObject {
     @Published var suggestions: [OptimizationSuggestion] = []
     @Published var isOptimizing = false
     @Published var optimizingStatus: String = ""
-    @Published var lastResult: MemoryOptimizer.OptimizationResult?
+    @Published private(set) var isAnalyzing = false
+    @Published private(set) var browserStates: [TabBrowser: TabAnalysisState] = [:]
+    @Published private(set) var completedRunID: UUID?
     /// 実行中の各ステップ（1件ずつチェックが付く実況表示に使う）
     @Published var steps: [OptStep] = []
 
@@ -2131,7 +2168,6 @@ final class PopoverViewModel: ObservableObject {
     /// 押す前に「これから何をするか」を要約したプレビュー。
     struct OptimizePreview {
         let count: Int
-        let actionText: String   // 何をするか（例: "キャッシュを削除・一時ファイルを整理"）
         let lines: [String]      // 実行内容を1件1行で（例: "使っていないアプリを終了：Adobe Creative Cloud"）
         let riskNote: String
         let deletesFiles: Bool
@@ -2148,14 +2184,12 @@ final class PopoverViewModel: ObservableObject {
         let active = suggestions.filter(\.hasSelectedTargets)
         guard !active.isEmpty else { return nil }
 
-        var labels: [String] = []
         var lines: [String] = []
         var est = 0.0
         var hasQuit = false, hasTab = false
         for s in active {
             // 親の全量ではなく、現在チェックされている実行対象だけを合算する。
-            // 見込み表示と同じ子項目の sizeMB を使い、未選択分を含めない。
-            // 再起動（すぐ使い直すので空きとして残らない）・DNS/フォント・ログイン項目は空き容量にならないので含めない。
+            // ディスク削除候補の使用量だけを、選択済みの子項目から合算する。
             if Self.contributesToEstimate(s) {
                 est += s.detailItems.isEmpty
                     ? s.estimatedSavingMB
@@ -2164,16 +2198,6 @@ final class PopoverViewModel: ObservableObject {
             lines.append(Self.previewLine(for: s))
             if s.type == .quitApp || s.type == .quitHeavyApp || s.type == .swapWarning || s.type == .restartApp { hasQuit = true }
             if s.type == .closeTab || s.type == .closeSafariTab { hasTab = true }
-            let name = Self.previewActionName(for: s)
-            if !labels.contains(name) { labels.append(name) }
-        }
-
-        // 動作名を並べる（多すぎる時は先頭3つ＋「ほか」）
-        let actionText: String
-        if labels.count > 3 {
-            actionText = labels.prefix(3).joined(separator: "・") + " ほか"
-        } else {
-            actionText = labels.joined(separator: "・")
         }
 
         let clearsBrowserCache = active.contains { $0.type == .clearBrowserCache }
@@ -2188,7 +2212,6 @@ final class PopoverViewModel: ObservableObject {
         let checkedCount = active.reduce(0) { $0 + ($1.detailItems.isEmpty ? 1 : $1.detailItems.filter(\.isSelected).count) }
         return OptimizePreview(
             count: checkedCount,
-            actionText: actionText,
             lines: lines,
             riskNote: riskNotes.joined(separator: " "),
             deletesFiles: deletesFiles,
@@ -2227,8 +2250,8 @@ final class PopoverViewModel: ObservableObject {
     /// 見込み量に含めるか。実際に空きとして残る操作だけを数える（盛らない）。
     static func contributesToEstimate(_ s: OptimizationSuggestion) -> Bool {
         switch s.type {
-        case .restartApp, .flushFontCache, .disableLoginItem: return false
-        default: return true
+        case .clearBrowserCache, .emptyTrash: return true
+        default: return false
         }
     }
 
@@ -2251,87 +2274,48 @@ final class PopoverViewModel: ObservableObject {
     private let optimizer = MemoryOptimizer()
     private let chromeAnalyzer = ChromeTabAnalyzer()
 
-    /// Types that were recently optimized — hidden from the list temporarily
-    private var recentlyOptimizedTypes: Set<SuggestionType> = []
+    func loadSuggestions(systemMemory: SystemMemoryInfo, processes: [ProcessMemoryInfo]) async {
+        guard !isAnalyzing, !isOptimizing else { return }
+        isAnalyzing = true
+        defer { isAnalyzing = false }
 
-    func loadSuggestions(systemMemory: SystemMemoryInfo, processes: [ProcessMemoryInfo], license: LicenseManager) async {
-        // Check if free tier user has remaining suggestions
-        guard license.canUseAISuggestions else {
-            suggestions = []
-            return
-        }
-
-        let tabs = await chromeAnalyzer.fetchTabs()
-        var newSuggestions = await advisor.analyze(
-            systemMemory: systemMemory,
-            processes: processes,
-            chromeTabs: tabs.isEmpty ? nil : tabs
-        )
-
-        // Filter out recently optimized types
-        if !recentlyOptimizedTypes.isEmpty {
-            newSuggestions = newSuggestions.filter { !recentlyOptimizedTypes.contains($0.type) }
-        }
-
-        suggestions = newSuggestions
-
+        let scans = Dictionary(uniqueKeysWithValues: TabBrowser.allCases.map {
+            ($0, chromeAnalyzer.fetchTabs(in: $0))
+        })
+        let candidates = await advisor.analyze(systemMemory: systemMemory, processes: processes, browserTabs: scans)
+        guard !Task.isCancelled else { return }
+        browserStates = scans.mapValues(\.state)
+        suggestions = candidates
     }
 
-    func optimize(systemMemory: SystemMemoryInfo, processes: [ProcessMemoryInfo], license: LicenseManager) async {
+    func optimize(processes: [ProcessMemoryInfo]) async {
+        guard !isOptimizing, !isAnalyzing else { return }
+        let toExecute = suggestions.filter(\.hasSelectedTargets)
+        guard !toExecute.isEmpty else { return }
         isOptimizing = true
-        lastResult = nil
-        steps = []
-
-        // 表示中の候補と選択をそのまま実行する。
-        // （以前はここで loadSuggestions を呼び直しており、推定値の再計算と選択リセットで
-        //  画面の表示値とボタン下の結果がズレていた）
-        if suggestions.isEmpty {
-            optimizingStatus = L10n.analyzing
-            await loadSuggestions(systemMemory: systemMemory, processes: processes, license: license)
+        defer {
+            optimizingStatus = ""
+            isOptimizing = false
+            steps = []
         }
 
-        // 実行対象＝選択ありの候補のみ
-        let toExecute = suggestions.filter(\.hasSelectedTargets)
-        let executedTypes = Set(toExecute.map(\.type))
-
-        // 手動で選ばれたアプリを学習対象として確実に作成してから、受諾履歴を記録する。
-        // 自動実行の eligibility が timesOptimized を見るため、ここが無いと新規ユーザーは
-        // 最初の自動実行条件を永久に満たせない。
-        let manuallyOptimizedApps = Set(toExecute.flatMap { suggestion -> [String] in
-            guard suggestion.type == .quitApp || suggestion.type == .restartApp else { return [] }
-            return suggestion.detailItems.filter(\.isSelected).map {
-                $0.name.replacingOccurrences(of: " のメモリ使用量", with: "")
-            }
-        })
-        PatternLearner.shared.recordSnapshot(processes: processes)
-
-        // 実況ステップを先に並べる（すべて未完了）。実行に合わせて1件ずつチェックが付く。
+        PatternLearner.shared.recordSnapshot(processes: ProcessMonitor.aggregateByApp(processes))
         steps = toExecute.map { OptStep(label: Self.stepLabel(for: $0)) }
-
         optimizingStatus = L10n.optimizing(count: toExecute.count)
-        lastResult = await optimizer.executeOptimizations(toExecute) { [weak self] index, done in
+        let record = await optimizer.executeOptimizations(toExecute) { [weak self] index, done in
             guard let self, done, index < self.steps.count else { return }
             withAnimation(.easeInOut(duration: 0.2)) { self.steps[index].done = true }
         }
 
-        for appName in manuallyOptimizedApps {
-            PatternLearner.shared.recordOptimized(appName: appName)
+        if let record, let run = record.memoryRun {
+            for action in run.actions where action.type == .quitApp || action.type == .restartApp {
+                for result in action.targets where result.status == .completed {
+                    if let appName = result.target { PatternLearner.shared.recordOptimized(appName: appName) }
+                }
+            }
+            completedRunID = record.id
         }
-
-        // Mark executed types as recently optimized
-        recentlyOptimizedTypes = executedTypes
-
-        // Remove executed suggestions from the current list immediately
-        suggestions.removeAll { executedTypes.contains($0.type) }
-
-        optimizingStatus = ""
-        isOptimizing = false
-        steps = []
-
-        // Clear the recently optimized filter after 60 seconds so they can reappear on next analysis
-        Task {
-            try? await Task.sleep(nanoseconds: 60_000_000_000)
-            recentlyOptimizedTypes.removeAll()
-        }
+        let executedIDs = Set(toExecute.map(\.id))
+        suggestions.removeAll { executedIDs.contains($0.id) }
     }
 }

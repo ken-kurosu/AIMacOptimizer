@@ -8,7 +8,6 @@ struct SettingsView: View {
     @AppStorage("launchAtLogin") private var launchAtLogin = true
     @AppStorage("autoOptimizeThreshold") private var autoOptimizeThreshold: Double = 90
     @AppStorage("enableNotifications") private var enableNotifications = true
-    @AppStorage("notifyThreshold") private var notifyThreshold: Double = 80
     @AppStorage("weeklyReportEnabled") private var weeklyReportEnabled = true
     @AppStorage("dailyStatusEnabled") private var dailyStatusEnabled = true
     @AppStorage("appLanguage") private var appLanguageRaw: String = AppLanguage.system.rawValue
@@ -16,6 +15,7 @@ struct SettingsView: View {
     @StateObject private var license = LicenseManager.shared
     @ObservedObject private var diskGuard = DiskGuard.shared
     @ObservedObject private var updateService = UpdateService.shared
+    @ObservedObject private var hotKey = GlobalHotKey.shared
     @AppStorage(UpdateService.automaticCheckKey) private var automaticCheckEnabled = true
     @AppStorage(AffiliateManager.recommendationsEnabledKey)
     private var showAffiliateRecommendations = AffiliateManager.recommendationsEnabledByDefault
@@ -105,6 +105,19 @@ struct SettingsView: View {
                     }
             } header: {
                 Text(L10n.startupSettings)
+            }
+
+            Section {
+                Toggle(L10n.phase1ShortcutLabel(GlobalHotKey.shortcutDisplay),
+                       isOn: Binding(get: { hotKey.enabled }, set: { hotKey.setEnabled($0) }))
+                Text(L10n.phase1ShortcutHelp)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                if let error = hotKey.registrationError {
+                    Text(L10n.phase1ShortcutError(error))
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
             }
 
             Section {
@@ -442,7 +455,7 @@ struct SettingsView: View {
                     .foregroundColor(.secondary)
 
                 Button(L10n.openAutomationSettings) {
-                    openAutomationPreferences()
+                    ChromeTabAnalyzer.openAutomationPreferences()
                 }
             } header: {
                 Text(L10n.browserIntegration)
@@ -547,20 +560,9 @@ struct SettingsView: View {
                 Toggle(L10n.enableNotifications, isOn: $enableNotifications)
 
                 if enableNotifications {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(L10n.notifyThreshold)
-                            Spacer()
-                            Text("\(Int(notifyThreshold))%")
-                                .foregroundColor(.secondary)
-                                .monospacedDigit()
-                        }
-                        Slider(value: $notifyThreshold, in: 60...95, step: 5)
-
-                        Text(L10n.notifyThresholdDesc)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
+                    Text(L10n.phase1NotificationRule)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
             } header: {
                 Text(L10n.notificationSettings)
@@ -799,9 +801,4 @@ struct SettingsView: View {
         }
     }
 
-    private func openAutomationPreferences() {
-        // Chrome/Safari のタブ操作(AppleScript)に必要なのはオートメーション権限
-        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!
-        NSWorkspace.shared.open(url)
-    }
 }

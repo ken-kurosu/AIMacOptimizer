@@ -1,17 +1,80 @@
 import Foundation
 
-/// Represents a Chrome browser tab
+enum TabBrowser: String, CaseIterable {
+    case chrome = "com.google.Chrome"
+    case safari = "com.apple.Safari"
+
+    var name: String { self == .chrome ? "Chrome" : "Safari" }
+}
+
+enum TabAnalysisState: Equatable {
+    case available, empty, permissionDenied, notRunning, unavailable
+}
+
+struct BrowserTabSnapshot {
+    let state: TabAnalysisState
+    var tabs: [ChromeTab] = []
+}
+
+/// Safari's scripting dictionary exposes a window ID and tab index, but no persistent tab ID.
 struct ChromeTab: Identifiable {
     let id: Int
+    let browser: TabBrowser
+    let browserProcess: ProcessIdentity
+    let windowID: Int
+    let tabIndex: Int
+    let nativeID: Int?
     let title: String
     let url: String
-    let windowIndex: Int
-    let tabIndex: Int
     var category: TabCategory = .unknown
 
-    var domain: String {
-        guard let url = URL(string: url) else { return "" }
-        return url.host ?? ""
+    var requiresExplicitSelection: Bool {
+        let title = title.lowercased()
+        if ["ログイン", "検索結果", "登录", "搜索结果"].contains(where: title.contains) { return true }
+        let words = title.split { !$0.isLetter && !$0.isNumber }
+        if zip(words, words.dropFirst()).contains(where: { first, second in
+            ((first == "log" || first == "sign") && second == "in") || (first == "search" && second == "results")
+        }) { return true }
+
+        // 解析できない URL は判定できないので、安全側（明示選択が必要）に倒す。
+        guard let location = URLComponents(string: url) else { return true }
+        let host = (location.host ?? "").lowercased().split(separator: ".")
+        if host.contains(where: { Self.containsAuthenticationWord($0) }) { return true }
+        let segments = location.path.lowercased().split(separator: "/")
+        if segments.contains(where: { segment in
+            // `wp-login.php` や `customer_login` のような連結語も単語単位で照合する。
+            Self.containsAuthenticationWord(segment) || Self.words(in: segment).first == "search"
+        }) { return true }
+        return location.queryItems?.contains { $0.name.lowercased() == "q" } == true
+    }
+
+    private static let authenticationTerms: Set<Substring> = [
+        "account", "accounts", "auth", "authenticate", "authorization", "authorize",
+        "login", "logon", "signin", "signon", "oauth", "oauth2", "oidc", "saml", "saml2", "sso"
+    ]
+
+    private static func words(in part: Substring) -> [Substring] {
+        part.split { $0 == "-" || $0 == "_" || $0 == "." || $0 == "+" }
+    }
+
+    /// `lessons` / `association` のような部分一致は拾わず、区切られた単語と
+    /// `log in` / `sign in` の2語の並びだけを認証系とみなす。
+    private static func containsAuthenticationWord(_ part: Substring) -> Bool {
+        let words = words(in: part)
+        if words.contains(where: authenticationTerms.contains) { return true }
+        return zip(words, words.dropFirst()).contains { first, second in
+            (first == "log" || first == "sign") && (second == "in" || second == "on")
+        }
+    }
+
+    func matches(_ current: Self) -> Bool {
+        guard browser == current.browser, browserProcess == current.browserProcess,
+              windowID == current.windowID, tabIndex == current.tabIndex,
+              url.utf8.elementsEqual(current.url.utf8) else { return false }
+        switch browser {
+        case .chrome: return nativeID != nil && nativeID == current.nativeID
+        case .safari: return title.utf8.elementsEqual(current.title.utf8)
+        }
     }
 }
 
@@ -38,8 +101,31 @@ enum TabCategory: String, CaseIterable {
 ///  これらをRAM解放量として表示していたため「2GB解放と出たのに実測0MB」が起きていた）
 struct ActionOutcome {
     var succeeded: Bool
-    /// このアクションが実際に空けたディスク容量(MB)。RAM系アクションは0。
     var freedDiskMB: Double = 0
+    var targets: [TargetOutcome] = []
+
+    init(succeeded: Bool, freedDiskMB: Double = 0) {
+        self.succeeded = succeeded
+        self.freedDiskMB = freedDiskMB
+    }
+
+    init(targets: [TargetOutcome]) {
+        self.succeeded = targets.contains { $0.status == .completed && $0.reason == nil }
+        self.targets = targets
+    }
+}
+
+struct TargetOutcome: Codable, Equatable {
+    enum Status: String, Codable { case completed, requested, skipped, failed }
+    enum Reason: String, Codable, Equatable {
+        case targetChanged, ambiguousTab, permissionDenied, unavailable, requestRejected, relaunchFailed, alreadyRequested
+    }
+
+    let status: Status
+    var reason: Reason?
+    var exitedFootprintMB: Double?
+    var target: String?    // App names only. Do not persist browser history.
+    var processExited = false
 }
 
 /// Suggestion from the smart advisor
@@ -66,7 +152,10 @@ struct OptimizationSuggestion: Identifiable {
         self.action = action
     }
 
+    var isInformational: Bool { type == .reviewChromeExtensions || type == .disableLoginItem }
+
     var hasSelectedTargets: Bool {
+        guard !isInformational else { return false }
         // A swap warning can be shown even when there are no apps the user can quit.
         if detailItems.isEmpty { return type != .swapWarning }
         return detailItems.contains(where: \.isSelected)
@@ -97,7 +186,7 @@ struct SuggestionDetailItem: Identifiable {
     }
 }
 
-enum SuggestionType: String {
+enum SuggestionType: String, Codable {
     case closeTab = "タブを閉じる"
     case closeSafariTab = "Safariタブを閉じる"
     case quitApp = "アプリを終了"

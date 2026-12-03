@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+command -v rg >/dev/null || { echo 'rg が必要です' >&2; exit 1; }
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SOURCE_DIR="$PROJECT_DIR/AIMacOptimizer/Sources"

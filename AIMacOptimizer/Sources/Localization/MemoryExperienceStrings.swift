@@ -39,6 +39,19 @@ extension L10n {
     static var phase1Board: String {
         memoryText("メモリの犯人ボード", "Memory contributors", "主要内存占用")
     }
+    static func phase1ShortcutLabel(_ shortcut: String) -> String {
+        memoryText("\(shortcut) でメモリ画面を開く", "Open the memory panel with \(shortcut)", "按 \(shortcut) 打开内存面板")
+    }
+    static var phase1ShortcutHelp: String {
+        memoryText("フルスクリーンでメニューバーが隠れていても、メモリ画面を開けます。",
+                   "Open the memory panel in full screen, even when the menu bar is hidden.",
+                   "在全屏模式下，即使菜单栏隐藏，也能打开内存面板。")
+    }
+    static func phase1ShortcutError(_ code: Int32) -> String {
+        memoryText("ショートカットを登録できませんでした。他のアプリが同じキーを使っている可能性があります（エラー \(code)）。",
+                   "The shortcut could not be registered. Another app may be using the same keys (error \(code)).",
+                   "无法注册快捷键。其他应用可能正在使用相同的按键组合（错误 \(code)）。")
+    }
     static var phase1NotificationRule: String {
         memoryText("メモリ圧迫が続くときや、Swap の出入り・使用量が急に増えたときに通知します。",
                    "Alerts when memory pressure persists, swap I/O is high, or swap use grows quickly.",
@@ -82,6 +95,7 @@ extension L10n {
         case .available: return memoryText("分析済み", "Analyzed", "已分析")
         case .empty: return memoryText("開いているタブなし", "No open tabs", "没有打开的标签页")
         case .permissionDenied: return memoryText("権限なし", "Permission denied", "权限未授予")
+        case .notRunning: return memoryText("起動していません", "Not running", "未运行")
         case .unavailable: return memoryText("分析できません", "Unavailable", "无法分析")
         }
     }

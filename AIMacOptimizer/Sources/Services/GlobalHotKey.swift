@@ -5,6 +5,9 @@ import Foundation
 /// System-registered shortcut, without a global event monitor or Accessibility access.
 final class GlobalHotKey: ObservableObject {
     static let shared = GlobalHotKey()
+    static let defaultKeyCode = UInt32(kVK_ANSI_M)
+    static let defaultModifiers = UInt32(controlKey | optionKey | cmdKey)
+    static let shortcutDisplay = "⌃⌥⌘M"
     private static let defaultsKey = "openPopoverHotKeyEnabled"
     private static let signature: OSType = 0x41494D4F // AIMO
 
@@ -71,7 +74,7 @@ final class GlobalHotKey: ObservableObject {
         }
 
         let id = EventHotKeyID(signature: Self.signature, id: 1)
-        let status = RegisterEventHotKey(UInt32(kVK_ANSI_M), UInt32(optionKey | cmdKey),
+        let status = RegisterEventHotKey(Self.defaultKeyCode, Self.defaultModifiers,
                                          id, target, UInt32(kEventHotKeyExclusive), &hotKey)
         if status != noErr {
             unregister()

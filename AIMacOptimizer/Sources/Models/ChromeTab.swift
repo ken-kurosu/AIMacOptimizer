@@ -8,7 +8,7 @@ enum TabBrowser: String, CaseIterable {
 }
 
 enum TabAnalysisState: Equatable {
-    case available, empty, permissionDenied, unavailable
+    case available, empty, permissionDenied, notRunning, unavailable
 }
 
 struct BrowserTabSnapshot {
@@ -29,13 +29,29 @@ struct ChromeTab: Identifiable {
     var category: TabCategory = .unknown
 
     var requiresExplicitSelection: Bool {
-        let location = (url.removingPercentEncoding ?? url).lowercased()
         let title = title.lowercased()
-        return ["login", "signin", "sign-in", "log-in", "/auth", "oauth", "sso",
-                "accounts.", "/search", "?q=", "&q=", "duckduckgo.com/?"].contains(where: location.contains)
-            || ["log in", "sign in", "search results", "ログイン", "検索結果", "登录", "搜索结果"]
-                .contains(where: title.contains)
+        if ["ログイン", "検索結果", "登录", "搜索结果"].contains(where: title.contains) { return true }
+        let words = title.split { !$0.isLetter && !$0.isNumber }
+        if zip(words, words.dropFirst()).contains(where: { first, second in
+            ((first == "log" || first == "sign") && second == "in") || (first == "search" && second == "results")
+        }) { return true }
+
+        guard let location = URLComponents(string: url) else { return false }
+        let host = (location.host ?? "").lowercased().split(separator: ".")
+        if host.contains(where: Self.authenticationTerms.contains) { return true }
+        let segments = location.path.lowercased().split(separator: "/")
+        if segments.contains(where: { segment in
+            let name = segment.prefix(while: { $0 != "." })
+            return Self.authenticationTerms.contains(name) || name == "search" || name == "search-results"
+        }) { return true }
+        return location.queryItems?.contains { $0.name.lowercased() == "q" } == true
     }
+
+    private static let authenticationTerms: Set<Substring> = [
+        "account", "accounts", "auth", "authenticate", "authorization", "authorize",
+        "login", "log-in", "log_in", "signin", "sign-in", "sign_in",
+        "oauth", "oauth2", "oidc", "saml", "saml2", "sso"
+    ]
 
     func matches(_ current: Self) -> Bool {
         guard browser == current.browser, browserProcess == current.browserProcess,

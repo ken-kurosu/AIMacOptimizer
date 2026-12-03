@@ -445,10 +445,8 @@ final class SmartAdvisor {
 
     private func classifyTabReason(_ tab: ChromeTab) -> String {
         if tab.url == "chrome://newtab/" || tab.url == "about:blank" { return "空の新しいタブ — 閉じる推奨" }
-        if tab.url.contains("login") || tab.url.contains("auth") { return "ログインページ — 再ログイン不要なら閉じる推奨" }
         if tab.title.contains("404") || tab.title.lowercased().contains("error") { return "エラーページ — 閉じる推奨" }
         if tab.title.lowercased().contains("not found") { return "ページ未検出 — 閉じる推奨" }
-        if tab.url.contains("google.com/search") || tab.url.contains("bing.com/search") { return "検索結果ページ — 閲覧済みなら閉じる推奨" }
         if tab.category == .closeable { return "長時間未使用 — 閉じる推奨" }
         return "重複タブ — 1つだけ残せば十分"
     }

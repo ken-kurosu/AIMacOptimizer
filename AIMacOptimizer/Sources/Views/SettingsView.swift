@@ -108,12 +108,13 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle(L10n.memoryText("⌥⌘M でメモリ画面を開く", "Open the panel with ⌥⌘M", "按 ⌥⌘M 打开面板"),
+                Toggle(L10n.phase1ShortcutLabel(GlobalHotKey.shortcutDisplay),
                        isOn: Binding(get: { hotKey.enabled }, set: { hotKey.setEnabled($0) }))
+                Text(L10n.phase1ShortcutHelp)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
                 if let error = hotKey.registrationError {
-                    Text(L10n.memoryText("ショートカットを登録できませんでした（\(error)）。",
-                                         "Could not register the shortcut (\(error)).",
-                                         "无法注册快捷键（\(error)）。"))
+                    Text(L10n.phase1ShortcutError(error))
                         .font(.caption)
                         .foregroundColor(.orange)
                 }

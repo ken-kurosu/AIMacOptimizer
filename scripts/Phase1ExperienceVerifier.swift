@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Foundation
 
 @main
@@ -6,12 +7,63 @@ struct Phase1ExperienceVerifier {
     @MainActor
     static func main() async throws {
         let fixtureDirectory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        checkShortcut()
         try await checkProcessIdentity()
+        await checkExitWait()
         try await checkTabs()
         checkAggregation()
         checkPressure()
         try await checkHistory(in: fixtureDirectory)
         checkEstimate()
+    }
+
+    private static func checkShortcut() {
+        precondition(GlobalHotKey.defaultKeyCode == UInt32(kVK_ANSI_M))
+        precondition(GlobalHotKey.defaultModifiers == UInt32(controlKey | optionKey | cmdKey))
+        let originalLanguage = L10n.current
+        defer { L10n.current = originalLanguage }
+        for language in AppLanguage.allCases {
+            L10n.current = language
+            precondition(L10n.phase1ShortcutLabel(GlobalHotKey.shortcutDisplay).contains("⌃⌥⌘M"))
+            precondition(!L10n.phase1ShortcutHelp.isEmpty)
+            precondition(L10n.phase1ShortcutError(-9878).contains("-9878"))
+            precondition(L10n.phase1BrowserState(.notRunning) != L10n.phase1BrowserState(.unavailable))
+        }
+        print("PASS: ⌃⌥⌘M Carbon modifiers and localized shortcut/browser status")
+    }
+
+    private final class ExitClock: Clock, @unchecked Sendable {
+        private let start = ContinuousClock().now
+        private let lock = NSLock()
+        private var offset: Duration = .zero
+
+        var elapsed: Duration { lock.withLock { offset } }
+        var minimumResolution: Duration { .milliseconds(1) }
+        var now: ContinuousClock.Instant { start + elapsed }
+
+        func sleep(until deadline: ContinuousClock.Instant, tolerance: Duration?) async throws {
+            try Task.checkCancellation()
+            lock.withLock { offset = start.duration(to: deadline) }
+        }
+    }
+
+    @MainActor
+    private static func checkExitWait() async {
+        let quit = ExitClock()
+        let quitConfirmed = await MemoryOptimizer.waitForExit(restart: false, clock: quit) {
+            quit.elapsed >= .seconds(9)
+        }
+        precondition(!quitConfirmed && quit.elapsed == .seconds(2))
+
+        let restart = ExitClock()
+        let exitConfirmed = await MemoryOptimizer.waitForExit(restart: true, clock: restart) {
+            restart.elapsed >= .seconds(9)
+        }
+        precondition(exitConfirmed && restart.elapsed == .seconds(9), "Restart can proceed as soon as the app exits")
+        let timeout = ExitClock()
+        let lateExit = await MemoryOptimizer.waitForExit(restart: true, clock: timeout) { false }
+        precondition(!lateExit && timeout.elapsed == .seconds(15), "An outstanding quit remains pending")
+        print("PASS: regular quit waits 2s; restart confirms a 9s exit and stops waiting at 15s")
     }
 
     @MainActor
@@ -66,6 +118,7 @@ struct Phase1ExperienceVerifier {
         precondition(preflight(approved, [tab(url: "https://example.com/current")]) == .targetChanged)
         precondition(ChromeTabAnalyzer.preflight(approved, in: .init(state: .permissionDenied)) == .permissionDenied)
         precondition(ChromeTabAnalyzer.preflight(approved, in: .init(state: .unavailable)) == .unavailable)
+        precondition(ChromeTabAnalyzer.preflight(approved, in: .init(state: .notRunning)) == .targetChanged)
         precondition(ChromeTabAnalyzer.preflight(approved, in: .init(state: .empty)) == .targetChanged)
 
         let safari = tab(.safari)
@@ -74,6 +127,27 @@ struct Phase1ExperienceVerifier {
         precondition(preflight(safari, [tab(.safari, window: 8)]) == .targetChanged)
         precondition(preflight(safari, [tab(.safari), tab(.safari, index: 3)]) == .ambiguousTab)
         precondition(ChromeTabAnalyzer.closeScript(for: tab(nativeID: nil)) == nil)
+
+        let protectedURLs = [
+            "https://sso.example.com/dashboard", "https://portal.sso.example.com",
+            "https://example.com/identity/%73so", "https://example.com/login.php",
+            "https://example.com/oauth2/authorize", "https://example.com/search/",
+            "https://example.com/results?src=menu&q=fixture"
+        ]
+        let unrelatedURLs = [
+            "https://example.com/lessons", "https://association.example.com",
+            "https://example.com/association", "https://example.com/searching",
+            "https://example.com/author", "https://example.com/?next=login"
+        ]
+        for url in protectedURLs {
+            precondition(tab(url: url).requiresExplicitSelection, url)
+        }
+        for url in unrelatedURLs {
+            precondition(!tab(url: url).requiresExplicitSelection, url)
+        }
+        precondition(!tab(title: "Design insights").requiresExplicitSelection)
+        precondition(tab(title: "Sign in to continue").requiresExplicitSelection)
+        print("PASS: authentication and search protection uses host, path, query and title boundaries")
 
         let login = tab(title: "Sign in", url: "https://accounts.example.com/oauth")
         let search = tab(.safari, title: "Search results", url: "https://example.com/search?q=fixture")

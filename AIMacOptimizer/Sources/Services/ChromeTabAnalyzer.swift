@@ -12,12 +12,15 @@ final class ChromeTabAnalyzer {
 
     @MainActor
     func fetchTabs(in browser: TabBrowser = .chrome) -> BrowserTabSnapshot {
-        guard let process = runningProcess(for: browser) else {
-            return .init(state: .unavailable)
+        let app = runningProcess(for: browser)
+        guard let process = app.identity else {
+            return .init(state: app.isRunning ? .unavailable : .notRunning)
         }
         let script = Self.fetchScript(for: browser)
         let reply = execute(script)
-        guard let rows = reply.value, rows.descriptorType == typeAEList, process.matches(runningProcess(for: browser)) else {
+        let current = runningProcess(for: browser)
+        guard current.isRunning else { return .init(state: .notRunning) }
+        guard let rows = reply.value, rows.descriptorType == typeAEList, process.matches(current.identity) else {
             return .init(state: reply.permissionDenied ? .permissionDenied : .unavailable)
         }
 
@@ -74,6 +77,7 @@ final class ChromeTabAnalyzer {
         switch current.state {
         case .permissionDenied: return .permissionDenied
         case .unavailable: return .unavailable
+        case .notRunning: return .targetChanged
         case .available, .empty: break
         }
         guard current.tabs.contains(where: tab.matches) else { return .targetChanged }
@@ -100,7 +104,7 @@ final class ChromeTabAnalyzer {
     @MainActor
     private func closeVerifiedTab(_ tab: ChromeTab) -> TargetOutcome {
         guard let script = Self.closeScript(for: tab),
-              tab.browserProcess.matches(runningProcess(for: tab.browser)) else {
+              tab.browserProcess.matches(runningProcess(for: tab.browser).identity) else {
             return .init(status: .skipped, reason: .targetChanged)
         }
         let reply = execute(script)
@@ -160,11 +164,11 @@ final class ChromeTabAnalyzer {
         """
     }
 
-    private func runningProcess(for browser: TabBrowser) -> ProcessIdentity? {
+    private func runningProcess(for browser: TabBrowser) -> (identity: ProcessIdentity?, isRunning: Bool) {
         let instances = NSRunningApplication.runningApplications(withBundleIdentifier: browser.rawValue)
             .filter { !$0.isTerminated }
-        guard instances.count == 1 else { return nil }
-        return ProcessIdentity.read(instances[0].processIdentifier)
+        guard instances.count == 1 else { return (nil, !instances.isEmpty) }
+        return (ProcessIdentity.read(instances[0].processIdentifier), true)
     }
 
     static func literal(_ value: String) -> String? {

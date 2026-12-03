@@ -7,6 +7,8 @@ final class MemoryOptimizer {
     private let fileManager = FileManager.default
     private let measurementMonitor = ProcessMonitor()
     @MainActor private static var terminationsInFlight: Set<ProcessIdentity> = []
+    // Suggestions can call different optimizer instances. Keep the inventory with the run that approved them.
+    @TaskLocal private static var batchProcessGroups: [pid_t: [ProcessMemoryInfo]]?
 
     static let bootTime: Int? = {
         var bootTime = timeval()
@@ -46,10 +48,11 @@ final class MemoryOptimizer {
         }
 
         let members: [(ProcessIdentity, Double)]
-        if app?.activationPolicy == .regular {
-            let inventory = measurementMonitor.getAllProcesses()
-            members = (ProcessMonitor.groupByOwner(inventory)[pid] ?? []).compactMap { sample in
-                guard let id = sample.identity, let footprint = sample.footprintMB else { return nil }
+        if app?.activationPolicy == .regular, let group = Self.batchProcessGroups?[pid],
+           group.contains(where: { $0.id == pid && identity.matches($0.identity) }) {
+            members = group.compactMap { sample in
+                guard let id = sample.identity, let footprint = sample.footprintMB,
+                      id.matches(ProcessIdentity.read(id.pid)) else { return nil }
                 return (id, footprint)
             }
         } else if let footprint = ProcessMonitor.physicalFootprintMB(pid) {
@@ -80,28 +83,39 @@ final class MemoryOptimizer {
             }
         }
 
-        let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(2)
-        while app?.isTerminated != true && !identity.hasExited() {
-            guard clock.now < deadline, !Task.isCancelled else {
-                return .init(status: .requested, target: name)
-            }
-            try? await Task.sleep(nanoseconds: 200_000_000)
+        let exited = await Self.waitForExit(restart: restart, clock: ContinuousClock()) {
+            app?.isTerminated == true || identity.hasExited()
         }
+        guard exited else { return .init(status: .requested, target: name) }
         let exitedMembers = members.filter { $0.0 == identity || $0.0.hasExited() }
         let exitedMB = exitedMembers.isEmpty ? nil : exitedMembers.reduce(0.0) { $0 + $1.1 }
 
         if restart, let relaunchURL {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = false
-            do {
-                try await NSWorkspace.shared.openApplication(at: relaunchURL, configuration: config)
-            } catch {
+            guard let launched = try? await NSWorkspace.shared.openApplication(at: relaunchURL, configuration: config),
+                  !launched.isTerminated else {
                 return .init(status: .failed, reason: .relaunchFailed,
                              exitedFootprintMB: exitedMB, target: name, processExited: true)
             }
         }
         return .init(status: .completed, exitedFootprintMB: exitedMB, target: name, processExited: true)
+    }
+
+    @MainActor
+    static func waitForExit<C: Clock>(restart: Bool, clock: C, hasExited: () -> Bool) async -> Bool
+        where C.Duration == Duration {
+        let deadline = clock.now.advanced(by: .seconds(restart ? 15 : 2))
+        while !hasExited() {
+            let now = clock.now
+            guard now < deadline, !Task.isCancelled else { return false }
+            do {
+                try await clock.sleep(until: min(now.advanced(by: .milliseconds(200)), deadline), tolerance: nil)
+            } catch {
+                return false
+            }
+        }
+        return true
     }
 
     @MainActor
@@ -432,20 +446,29 @@ final class MemoryOptimizer {
         guard !approved.isEmpty else { return nil }
 
         let before = MemoryMeasurement(measurementMonitor.sampleMemory())
+        let mayTerminateProcesses = approved.contains { suggestion in
+            switch suggestion.type {
+            case .quitApp, .quitHeavyApp, .restartApp, .swapWarning: return true
+            default: return false
+            }
+        }
+        let groups = mayTerminateProcesses ? ProcessMonitor.groupByOwner(measurementMonitor.getAllProcesses()) : nil
         var actions: [MemoryRun.Action] = []
         var freedDiskMB = 0.0
         var anySucceeded = false
-        for (index, suggestion) in approved.enumerated() {
-            if let onProgress { await onProgress(index, false) }
-            let outcome = await suggestion.action(suggestion.detailItems)
-            var targets = outcome.targets
-            if targets.isEmpty {
-                targets = [.init(status: outcome.succeeded ? .completed : .failed)]
+        await Self.$batchProcessGroups.withValue(groups) {
+            for (index, suggestion) in approved.enumerated() {
+                if let onProgress { await onProgress(index, false) }
+                let outcome = await suggestion.action(suggestion.detailItems)
+                var targets = outcome.targets
+                if targets.isEmpty {
+                    targets = [.init(status: outcome.succeeded ? .completed : .failed)]
+                }
+                actions.append(.init(type: suggestion.type, title: suggestion.title, targets: targets))
+                freedDiskMB += outcome.freedDiskMB
+                anySucceeded = anySucceeded || outcome.succeeded
+                if let onProgress { await onProgress(index, true) }
             }
-            actions.append(.init(type: suggestion.type, title: suggestion.title, targets: targets))
-            freedDiskMB += outcome.freedDiskMB
-            anySucceeded = anySucceeded || outcome.succeeded
-            if let onProgress { await onProgress(index, true) }
         }
 
         // Let the OS reflect completed actions before taking the second snapshot.

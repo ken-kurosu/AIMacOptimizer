@@ -2227,7 +2227,7 @@ final class PopoverViewModel: ObservableObject {
     /// 見込み量に含めるか。実際に空きとして残る操作だけを数える（盛らない）。
     static func contributesToEstimate(_ s: OptimizationSuggestion) -> Bool {
         switch s.type {
-        case .restartApp, .flushFontCache, .disableLoginItem: return false
+        case .restartApp, .flushFontCache, .disableLoginItem, .reviewChromeExtensions: return false
         default: return true
         }
     }

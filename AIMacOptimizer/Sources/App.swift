@@ -54,12 +54,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, UNUs
         // Add Edit menu for ⌘C/⌘V/⌘X/⌘A in text fields
         setupEditMenu()
 
-        // Create menu bar status item
-        setupStatusItem()
-
         // 常駐アプリは常に「起動中」扱いのため、デリゲートで willPresent を実装しないと
         // 閾値通知などがバナー表示されず抑制される。ここでデリゲートを設定する。
         UNUserNotificationCenter.current().delegate = self
+        setupStatusItem()
+        GlobalHotKey.shared.start { [weak self] in
+            PopoverNavigation.shared.openMemoryBoard()
+            self?.showPopover(fromStatusItem: false)
+        }
 
         // スケジュール自動最適化を初期化（保存設定が有効なら定期実行を開始）
         _ = ScheduleManager.shared
@@ -223,19 +225,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, UNUs
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                didReceive response: UNNotificationResponse,
                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else {
+            completionHandler()
+            return
+        }
         let category = response.notification.request.content.categoryIdentifier
         DispatchQueue.main.async { [weak self] in
-            NSApp.activate(ignoringOtherApps: true)
-            // 「詳しい診断・レポートを開けます」系の通知は、診断タブ(週次レポートカードがある)へ遷移
-            if category == "STATUS_DIGEST" {
-                PopoverNavigation.shared.requestedTab = 2
+            switch category {
+            case NotificationService.memoryCategory: PopoverNavigation.shared.openMemoryBoard()
+            case NotificationService.diskCategory: PopoverNavigation.shared.requestedTab = 1
+            case "STATUS_DIGEST": PopoverNavigation.shared.requestedTab = 2
+            default: break
             }
-            self?.showPopover()
+            self?.showPopover(fromStatusItem: false)
         }
         completionHandler()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        GlobalHotKey.shared.stop()
         monitor.stopMonitoring()
     }
 
@@ -252,7 +260,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, UNUs
             cancellable = monitor.$systemMemory
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] memoryInfo in
-                    self?.updateStatusItemDisplay(with: memoryInfo)
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.updateStatusItemDisplay(with: memoryInfo)
+                        OptimizationAuditStore.shared.remeasureDueRuns(
+                            at: Date(), bootTime: MemoryOptimizer.bootTime,
+                            measurement: MemoryMeasurement(memoryInfo)
+                        )
+                        NotificationService.shared.observeMemory(memoryInfo) {
+                            self.monitor.fetchTopProcessesOnce().first { !$0.isSystemProcess }
+                        }
+                    }
                 }
         }
     }
@@ -297,24 +315,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, UNUs
         }
     }
 
-    private func showPopover() {
-        if panel == nil {
-            createPanel()
-        }
+    private func showPopover(fromStatusItem: Bool = true) {
+        if panel == nil { createPanel() }
+        guard let panel else { return }
 
-        guard let panel = panel, let button = statusItem.button else { return }
+        let mouse = NSEvent.mouseLocation
+        let anchor = fromStatusItem ? statusItem?.button?.window : nil
+        guard let screen = anchor?.screen ?? NSScreen.screens.first(where: { $0.frame.contains(mouse) })
+                ?? NSScreen.main else { return }
+        let bounds = screen.visibleFrame
+        let width: CGFloat = 320
+        let height: CGFloat = 580
+        let buttonFrame = anchor?.frame
+        let x = (buttonFrame?.midX ?? bounds.midX) - width / 2
+        let y = (buttonFrame?.minY ?? bounds.maxY) - height - 4
+        let origin = NSPoint(x: max(bounds.minX, min(x, bounds.maxX - width)),
+                             y: max(bounds.minY, min(y, bounds.maxY - height)))
+        panel.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: height)), display: true)
 
-        // Position panel below the status item
-        let buttonFrame = button.window?.convertToScreen(button.frame) ?? .zero
-        let panelWidth: CGFloat = 320
-        let panelHeight: CGFloat = 580
-        let x = buttonFrame.midX - panelWidth / 2
-        let y = buttonFrame.minY - panelHeight - 4
-
-        panel.setFrame(NSRect(x: x, y: y, width: panelWidth, height: panelHeight), display: true)
-        panel.makeKeyAndOrderFront(nil)
-        // 表示中はプロセス一覧を含むフル更新に切り替える（即時に一覧を出す）
         monitor.setActive(true)
+        panel.orderFrontRegardless()
+        panel.makeKey()
     }
 
     private func createPanel() {
@@ -334,6 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, UNUs
         newPanel.contentView = hosting
         newPanel.isReleasedWhenClosed = false
         newPanel.level = .statusBar
+        newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         newPanel.isFloatingPanel = true
         newPanel.hidesOnDeactivate = false  // THIS is the key — stays open during system dialogs
         newPanel.becomesKeyOnlyIfNeeded = false
@@ -362,7 +384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, UNUs
             let mem = self.monitor.systemMemory
             let memPercent = mem.usagePercent
             let storage = StorageAnalyzer().getStorageInfo()
-            NotificationService.shared.checkAndNotify(memory: mem, diskFreeGB: storage.freeGB)
+            NotificationService.shared.checkDiskAlert(diskFreeGB: storage.freeGB)
             // ストレージ圧迫を監視し、圧迫時は安全なキャッシュ/ログの削除を提案/自動実行
             Task { @MainActor in DiskGuard.shared.evaluate() }
 

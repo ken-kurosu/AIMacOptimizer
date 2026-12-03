@@ -7,6 +7,15 @@ struct ProcessMemoryInfo: Identifiable, Comparable {
     let memoryMB: Double
     let isSystemProcess: Bool
     let bundleIdentifier: String?
+    var identity: ProcessIdentity?
+    var parentPID: pid_t?
+    var footprintMB: Double?
+    var appName: String?
+    var isRegularApplication = false
+    var relatedProcessNames: [String] = []
+    var parentName: String?
+    var isTerminalJob = false
+    var includesResidentFallback = false
 
     var memoryFormatted: String {
         if memoryMB >= 1024 {
@@ -27,7 +36,7 @@ struct SystemMemoryInfo {
     let freeMB: Double
     let compressedMB: Double
     let swapUsedMB: Double
-    /// vm_statistics64 の回収可能ページと直近のswap入出力から算出した圧迫度。
+    /// Kernel pressure when available, with a VM statistics estimate as fallback.
     let pressureLevel: MemoryPressureLevel
     let swapInsMBPerSecond: Double
     let swapOutsMBPerSecond: Double
@@ -55,13 +64,7 @@ struct SystemMemoryInfo {
         return (freeMB / totalMB) * 100
     }
 
-    var severity: MemorySeverity {
-        switch pressureLevel {
-        case .green: return .low
-        case .yellow: return .medium
-        case .red: return .high
-        }
-    }
+    var severity: MemorySeverity { pressureLevel.severity }
 
     var hasRecentSwapActivity: Bool {
         swapInsMBPerSecond > 0.01 || swapOutsMBPerSecond > 0.01
@@ -84,6 +87,14 @@ enum MemoryPressureLevel: String, Codable {
     case green
     case yellow
     case red
+
+    var severity: MemorySeverity {
+        switch self {
+        case .green: return .low
+        case .yellow: return .medium
+        case .red: return .high
+        }
+    }
 }
 
 enum MemorySeverity: String {

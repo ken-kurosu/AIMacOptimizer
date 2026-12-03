@@ -9,17 +9,16 @@ func run() async {
     AppActivityTracker.shared.start()
     let monitor = ProcessMonitor()
     let memory = monitor.sampleMemory()
-    let processes = monitor.fetchTopProcessesOnce()
+    let processes = monitor.getAllProcesses()
 
     let suggestions = await SmartAdvisor().analyze(
-        systemMemory: memory, processes: processes, chromeTabs: nil, includeBrowserTabs: false
+        systemMemory: memory, processes: processes, includeBrowserTabs: false
     )
 
     print(String(format: "メモリ: 使用 %.0f%% ／ 圧迫度 %@", memory.usagePercent, memory.pressureLevel.rawValue))
     print("\n=== AI最適化提案（\(suggestions.count)件）===")
     for (i, s) in suggestions.enumerated() {
-        let selected = s.detailItems.filter(\.isSelected).count
-        let willRun = s.detailItems.isEmpty || selected > 0
+        let willRun = s.hasSelectedTargets
         print("\n[\(i + 1)] \(s.title)  — \(willRun ? "▶ ワンクリックで実行される" : "・実行されない（チェックなし）")")
         print("    種類: \(s.type.rawValue) ／ \(s.description)")
         for d in s.detailItems {
@@ -41,7 +40,7 @@ func run() async {
 
     // 件数がチェックに追従するか（未チェックの項目を1つ付ける→+1、外す→元に戻る）
     let before = vm.optimizePreview?.count ?? 0
-    if let si = vm.suggestions.firstIndex(where: { $0.detailItems.contains { !$0.isSelected } }),
+    if let si = vm.suggestions.firstIndex(where: { !$0.isInformational && $0.detailItems.contains { !$0.isSelected } }),
        let di = vm.suggestions[si].detailItems.firstIndex(where: { !$0.isSelected }) {
         vm.suggestions[si].detailItems[di].isSelected = true
         let checked = vm.optimizePreview?.count ?? 0

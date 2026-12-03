@@ -8,6 +8,7 @@ trap 'rm -rf "$VERIFY_TMP"' EXIT
 swiftc \
     "$PROJECT_DIR/AIMacOptimizer/Sources/Localization/Strings.swift" \
     "$PROJECT_DIR/AIMacOptimizer/Sources/Models/ProcessInfo.swift" \
+    "$PROJECT_DIR/AIMacOptimizer/Sources/Services/ProcessIdentity.swift" \
     "$PROJECT_DIR/AIMacOptimizer/Sources/Models/UsagePattern.swift" \
     "$PROJECT_DIR/AIMacOptimizer/Sources/Services/MemoryPressurePolicy.swift" \
     "$PROJECT_DIR/AIMacOptimizer/Sources/Services/AutoOptimizationPolicy.swift" \

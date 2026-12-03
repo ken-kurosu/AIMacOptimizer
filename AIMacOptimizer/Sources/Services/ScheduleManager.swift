@@ -64,7 +64,7 @@ final class ScheduleManager: ObservableObject {
     /// パネル非表示中でも学習を進めるためのワンショット取得。
     func recordLearningSnapshot() {
         let procs = procSource.fetchOnce().processes
-        learner.recordSnapshot(processes: procs)
+        learner.recordSnapshot(processes: ProcessMonitor.aggregateByApp(procs))
     }
 
     private func startSchedule() {
@@ -128,34 +128,24 @@ final class ScheduleManager: ObservableObject {
             learner.getSmartSuggestions(processes: snap.processes, systemMemory: snap.memory)
         }
 
-        // 実際に解放されたメモリを測るため実行前の空きを記録
-        let freeBefore = optimizer.currentFreeMemoryMB()
-
-        // 過去に3回以上手動最適化した、かつ現在アイドル確度の高いアプリだけを自動終了
-        var actionsExecuted = 0
+        var approved: [(suggestion: OptimizationSuggestion, appName: String)] = []
         for suggestion in suggestions.prefix(schedule.maxAutoActions) where suggestion.type == .quitApp {
             let appName = suggestion.title
                 .replacingOccurrences(of: "[高確度] ", with: "")
                 .replacingOccurrences(of: "[中確度] ", with: "")
                 .replacingOccurrences(of: " を終了", with: "")
-
             let eligible = await MainActor.run { () -> Bool in
                 guard let profile = learner.profiles[appName] else { return false }
                 return AutoOptimizationPolicy.profileAllows(profile, atHour: hour)
             }
-            if eligible {
-                let outcome = await suggestion.action(suggestion.detailItems)
-                if outcome.succeeded {
-                    actionsExecuted += 1
-                    await MainActor.run { learner.recordOptimized(appName: appName) }
-                }
-            }
+            if eligible { approved.append((suggestion, appName)) }
         }
-        // RAMパージは行わない（非rootで失敗し、空き指標にもほぼ反映されないため）
 
-        // 実行後、メモリ返却が反映されるまで少し待ってから実測（推定ではなく実際の解放量を報告）
-        try? await Task.sleep(nanoseconds: 2_000_000_000)
-        let freedMB = actionsExecuted > 0 ? max(0, optimizer.currentFreeMemoryMB() - freeBefore) : 0
+        let record = await optimizer.executeOptimizations(approved.map(\.suggestion), source: "scheduled")
+        let actions = record?.memoryRun?.actions ?? []
+        for (candidate, action) in zip(approved, actions) where action.confirmedExits > 0 {
+            await MainActor.run { learner.recordOptimized(appName: candidate.appName) }
+        }
 
         await MainActor.run {
             lastAutoRun = Date()
@@ -163,12 +153,12 @@ final class ScheduleManager: ObservableObject {
             isAutoRunning = false
         }
 
-        // Notify user if actions were taken（実測値で通知）
-        if actionsExecuted > 0 {
-            let freedText = freedMB >= 1 ? "約\(Int(freedMB))MBを解放しました" : "メモリを整理しました"
+        if !actions.isEmpty {
+            let exited = actions.reduce(0) { $0 + $1.confirmedExits }
+            let requested = actions.reduce(0) { $0 + $1.count(.requested) }
             sendNotification(
-                title: "自動最適化を実行しました",
-                body: "\(actionsExecuted)件のアプリを終了し、\(freedText)。"
+                title: "自動最適化の結果",
+                body: "終了確認 \(exited)件、終了要求送信 \(requested)件。詳細はメモリタブの実行履歴で確認できます。"
             )
         }
     }
@@ -209,6 +199,7 @@ final class ScheduleManager: ObservableObject {
         content.title = title
         content.body = body
         content.sound = .default
+        content.categoryIdentifier = NotificationService.memoryCategory
 
         let request = UNNotificationRequest(
             identifier: UUID().uuidString,

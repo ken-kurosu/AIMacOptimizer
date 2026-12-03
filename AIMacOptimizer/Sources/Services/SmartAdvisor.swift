@@ -25,106 +25,26 @@ final class SmartAdvisor {
         "Epic Games", "Battle.net",
     ]
 
-    /// Analyze the current system state and generate suggestions
+    /// Analyze the current system state and generate suggestions.
     func analyze(
         systemMemory: SystemMemoryInfo,
         processes: [ProcessMemoryInfo],
-        chromeTabs: [ChromeTab]? = nil,
-        includeBrowserTabs: Bool = true   // false: Safariのタブを読まない（検証スクリプト用。AppleScriptの権限ダイアログ・閲覧内容の読み取りを避ける）
+        browserTabs: [TabBrowser: BrowserTabSnapshot] = [:],
+        includeBrowserTabs: Bool = true
     ) async -> [OptimizationSuggestion] {
         var suggestions: [OptimizationSuggestion] = []
+        let apps = ProcessMonitor.aggregateByApp(processes)
 
-        // 1. Chrome tabs — closeable & duplicate tabs
-        if let tabs = chromeTabs {
-            let closeableTabs = tabs.filter { $0.category == .closeable }
-            let duplicateTabs = chromeAnalyzer.findDuplicates(in: tabs)
-            let allCloseable = Set(closeableTabs.map(\.id)).union(duplicateTabs.map(\.id))
-
-            let tabsToClose = tabs.filter { allCloseable.contains($0.id) }
-            if !tabsToClose.isEmpty {
-                let estimatedMB = Double(tabsToClose.count) * 80
-
-                let tabDetails = tabsToClose.map { tab -> SuggestionDetailItem in
-                    let reason = classifyTabReason(tab)
-                    return SuggestionDetailItem(
-                        name: String(tab.title.prefix(40)),
-                        detail: reason + " ブックマーク済みなら安全に閉じられます",
-                        sizeMB: 80,
-                        isSelected: true,
-                        isRecommended: tab.category == .closeable
-                    )
+        if includeBrowserTabs {
+            for browser in TabBrowser.allCases {
+                if let tabs = browserTabs[browser]?.tabs, let suggestion = tabSuggestion(tabs, browser: browser) {
+                    suggestions.append(suggestion)
                 }
-
-                suggestions.append(OptimizationSuggestion(
-                    type: .closeTab,
-                    title: L10n.suggestCloseChromeTabs(count: tabsToClose.count),
-                    description: L10n.estimatedFreeMB(Int(estimatedMB)),
-                    estimatedSavingMB: estimatedMB,
-                    detailItems: tabDetails,
-                    action: { [weak self] selected in
-                        guard let self else { return ActionOutcome(succeeded: false) }
-                        let targets = zip(tabsToClose, selected).filter { $0.1.isSelected }.map { $0.0 }
-                        guard !targets.isEmpty else { return ActionOutcome(succeeded: false) }
-                        let closed = await self.chromeAnalyzer.closeTabs(targets)
-                        return ActionOutcome(succeeded: closed > 0)
-                    }
-                ))
-            }
-        }
-
-        // 2. Safari tabs
-        let safariTabs = includeBrowserTabs ? await optimizer.fetchSafariTabs() : []
-        if safariTabs.count > 5 {
-            let closeableSafari = safariTabs.filter { tab in
-                let url = tab.url.lowercased()
-                let title = tab.title.lowercased()
-                return url.contains("about:blank") ||
-                    title.contains("favorites") ||
-                    url.contains("google.com/search") ||
-                    url.contains("bing.com/search") ||
-                    title.contains("404") ||
-                    title.contains("error") ||
-                    title.isEmpty
-            }
-
-            if !closeableSafari.isEmpty {
-                let estimatedMB = Double(closeableSafari.count) * 60
-                let tabDetails = closeableSafari.map { tab -> SuggestionDetailItem in
-                    SuggestionDetailItem(
-                        name: tab.title.isEmpty ? "(空白タブ)" : String(tab.title.prefix(40)),
-                        detail: classifySafariTabReason(title: tab.title, url: tab.url) + " ブックマーク済みなら安全に閉じられます",
-                        sizeMB: 60,
-                        isSelected: true,
-                        isRecommended: true
-                    )
-                }
-
-                suggestions.append(OptimizationSuggestion(
-                    type: .closeSafariTab,
-                    title: L10n.suggestCloseSafariTabs(count: closeableSafari.count),
-                    description: L10n.estimatedFreeMB(Int(estimatedMB)),
-                    estimatedSavingMB: estimatedMB,
-                    detailItems: tabDetails,
-                    action: { [weak self] selected in
-                        guard let self else { return ActionOutcome(succeeded: false) }
-                        let targets = zip(closeableSafari, selected).filter { $0.1.isSelected }.map { $0.0 }
-                        guard !targets.isEmpty else { return ActionOutcome(succeeded: false) }
-                        var closed = 0
-                        // Close in reverse order to avoid index shifting
-                        let sorted = targets.sorted { ($0.windowIndex, $0.index) > ($1.windowIndex, $1.index) }
-                        for tab in sorted {
-                            if await self.optimizer.closeSafariTab(windowIndex: tab.windowIndex, tabIndex: tab.index) {
-                                closed += 1
-                            }
-                        }
-                        return ActionOutcome(succeeded: closed > 0)
-                    }
-                ))
             }
         }
 
         // 3. Background apps
-        let backgroundApps = findBackgroundApps(processes)
+        let backgroundApps = findBackgroundApps(apps)
         if !backgroundApps.isEmpty {
             let totalMB = backgroundApps.reduce(0.0) { $0 + $1.memoryMB }
             let appDetails = backgroundApps.map { app -> SuggestionDetailItem in
@@ -146,11 +66,7 @@ final class SmartAdvisor {
                 action: { [weak self] selected in
                     guard let self else { return ActionOutcome(succeeded: false) }
                     let targets = zip(backgroundApps, selected).filter { $0.1.isSelected }.map { $0.0 }
-                    var success = false
-                    for app in targets {
-                        if self.optimizer.quitApp(name: app.name) { success = true }
-                    }
-                    return ActionOutcome(succeeded: success)
+                    return await self.optimizer.quitApps(targets)
                 }
             ))
         }
@@ -159,7 +75,7 @@ final class SmartAdvisor {
         //   固定26リストに無い実際のRAM大食いアプリを、ユーザーが自分で選んで終了できる枠。
         //   全件デフォルト未チェック・isRecommended=false のため、ワンクリック実行では
         //   （detailItems.contains(where: isSelected) が false になり）自動実行されない。
-        let topApps = findTopMemoryApps(processes)
+        let topApps = topMemoryCandidates(apps)
         if !topApps.isEmpty {
             let appDetails = topApps.map { app -> SuggestionDetailItem in
                 var lastUsed = ""
@@ -189,28 +105,53 @@ final class SmartAdvisor {
                     guard let self else { return ActionOutcome(succeeded: false) }
                     let targets = zip(topApps, selected).filter { $0.1.isSelected }.map { $0.0 }
                     guard !targets.isEmpty else { return ActionOutcome(succeeded: false) }
-                    var success = false
-                    for app in targets {
-                        // terminate()相当（通常の終了）。未保存なら各アプリが保存ダイアログを出す
-                        if self.optimizer.quitApp(name: app.name) { success = true }
-                    }
-                    return ActionOutcome(succeeded: success)
+                    return await self.optimizer.quitApps(targets)
                 }
             ))
         }
 
+        if ProcessIdentity.supportsVerifiedSignal {
+            let shells: Set<String> = ["login", "zsh", "bash", "fish", "sh", "tmux", "screen"]
+            let jobs = Array(apps.filter {
+                $0.isTerminalJob && !$0.isSystemProcess && $0.id != getpid()
+                    && $0.memoryMB >= 200 && !shells.contains($0.name)
+            }.prefix(5))
+            if !jobs.isEmpty {
+                let details = jobs.map { job in
+                    let name = "\(job.name) · PID \(job.id)"
+                    let parent = job.parentName ?? ""
+                    return SuggestionDetailItem(
+                        name: name,
+                        detail: L10n.memoryText("\(parent) で実行中。終了すると処理が中断します。",
+                                                "Running under \(parent). Quitting interrupts its work.",
+                                                "由 \(parent) 启动，退出会中断正在进行的任务。"),
+                        sizeMB: job.memoryMB, isSelected: false
+                    )
+                }
+                suggestions.append(OptimizationSuggestion(
+                    type: .quitHeavyApp,
+                    title: L10n.memoryText("ターミナルの処理を終了", "Quit terminal jobs", "退出终端任务"),
+                    description: L10n.quitSaveWorkNote,
+                    estimatedSavingMB: 0,
+                    detailItems: details,
+                    action: { [optimizer] selected in
+                        let targets = zip(jobs, selected).filter { $0.1.isSelected }.map { $0.0 }
+                        return await optimizer.quitApps(targets, allowCommandLine: true)
+                    }
+                ))
+            }
+        }
+
         // 4. Memory leak candidates (apps using excessive memory)
         let leakThreshold = max(500, systemMemory.totalMB * 0.05)
-        // 再起動は既定でチェックが入るため、実際に終了・再起動できる通常アプリだけに絞り、
-        // 今使っているアプリ（最前面・直近10分）も外す。CLI/ヘルパー(例: "2.1.283"=Claude Code, "node")は
-        // quitApp の対象にならず失敗するだけなので、一覧に出さない。
-        let leakCandidates = processes.filter {
-            $0.memoryMB > leakThreshold && !$0.isSystemProcess
-                && isQuittableApp($0, excludeInUse: true)
+        // Avoid offering two actions on the same app in a single batch.
+        let quitCandidates = Set((backgroundApps + topApps).map(\.id))
+        let essentialApps = ["Google Chrome", "Cursor", "Xcode", "Safari"]
+        let leakCandidates = apps.filter {
+            $0.memoryMB > leakThreshold && isQuittableApp($0, excludeInUse: true)
+                && !quitCandidates.contains($0.id) && !essentialApps.contains($0.name)
         }
         for app in leakCandidates {
-            let essentialApps = ["Google Chrome", "Cursor", "Xcode", "Safari"]
-            guard !essentialApps.contains(app.name) else { continue }
 
             // 再起動の解放量は予測しない（実際の解放量は実行後に実測表示）。使用量の事実だけ示す。
             let details = [
@@ -218,7 +159,7 @@ final class SmartAdvisor {
                     name: "\(app.name) のメモリ使用量",
                     detail: "\(app.memoryFormatted) を使用中（全メモリの\(Int(app.memoryMB / systemMemory.totalMB * 100))%）。長時間起動でメモリがたまっている場合、再起動でリセットされます。作業中のデータは事前に保存してください",
                     sizeMB: app.memoryMB,
-                    isSelected: true,
+                    isSelected: false,
                     isRecommended: true
                 )
             ]
@@ -231,8 +172,9 @@ final class SmartAdvisor {
                 detailItems: details,
                 action: { [weak self] selected in
                     guard selected.first?.isSelected ?? true else { return ActionOutcome(succeeded: false) }
-                    let ok = await self?.optimizer.restartApp(name: app.name, bundleIdentifier: app.bundleIdentifier) ?? false
-                    return ActionOutcome(succeeded: ok)
+                    guard let self else { return ActionOutcome(succeeded: false) }
+                    let result = await self.optimizer.terminate(app.identity, name: app.name, restart: true)
+                    return ActionOutcome(targets: [result])
                 }
             ))
         }
@@ -261,11 +203,15 @@ final class SmartAdvisor {
                     guard let self else { return ActionOutcome(succeeded: false) }
                     let targets = zip(browserCaches, selected).filter { $0.1.isSelected }.map { $0.0 }
                     var totalFreed: Double = 0
+                    var outcomes: [TargetOutcome] = []
                     for cache in targets {
-                        totalFreed += self.optimizer.clearBrowserCache(paths: cache.paths)
+                        let freed = self.optimizer.clearBrowserCache(paths: cache.paths)
+                        totalFreed += freed
+                        outcomes.append(.init(status: freed > 0 ? .completed : .failed, target: cache.browser))
                     }
-                    // キャッシュ削除はディスクを空ける（RAMではない）
-                    return ActionOutcome(succeeded: totalFreed > 0, freedDiskMB: totalFreed)
+                    var outcome = ActionOutcome(targets: outcomes)
+                    outcome.freedDiskMB = totalFreed
+                    return outcome
                 }
             ))
         }
@@ -274,13 +220,13 @@ final class SmartAdvisor {
         let extensions = optimizer.getChromeExtensions()
         let heavyExtensions = extensions.filter { $0.sizeMB > 5 }
         if !heavyExtensions.isEmpty {
-            // Each extension also uses ~30-100MB RAM at runtime
-            let runtimeEstimate = Double(heavyExtensions.count) * 50
             let extDetails = heavyExtensions.map { ext -> SuggestionDetailItem in
                 SuggestionDetailItem(
                     name: ext.name,
-                    detail: "ストレージ \(String(format: "%.0f MB", ext.sizeMB)) + ランタイムメモリ約50MB。ここでは自動削除しません。不要なら chrome://extensions で無効化できます",
-                    sizeMB: ext.sizeMB + 50,
+                    detail: L10n.memoryText("不要なら chrome://extensions で無効化できます。",
+                                            "Disable extensions you no longer use at chrome://extensions.",
+                                            "可以在 chrome://extensions 停用不再使用的扩展。"),
+                    sizeMB: ext.sizeMB,
                     isSelected: false, // don't auto-select — info only
                     isRecommended: ext.sizeMB > 20
                 )
@@ -289,8 +235,8 @@ final class SmartAdvisor {
             suggestions.append(OptimizationSuggestion(
                 type: .reviewChromeExtensions,
                 title: L10n.suggestHeavyChromeExtensions(count: heavyExtensions.count),
-                description: L10n.suggestRuntimeMemory(Int(runtimeEstimate)),
-                estimatedSavingMB: runtimeEstimate,
+                description: "",
+                estimatedSavingMB: 0,
                 detailItems: extDetails,
                 action: { _ in ActionOutcome(succeeded: true) } // Info-only — user manually disables in Chrome
             ))
@@ -316,7 +262,7 @@ final class SmartAdvisor {
                 type: .disableLoginItem,
                 title: L10n.suggestReviewLoginItems(count: loginItems.count),
                 description: L10n.suggestLoginItemsUsing(Int(totalLoginMB)),
-                estimatedSavingMB: totalLoginMB * 0.5, // Not all will be disabled
+                estimatedSavingMB: 0,
                 detailItems: loginDetails,
                 action: { _ in ActionOutcome(succeeded: true) } // Info-only — user disables in System Settings
             ))
@@ -370,15 +316,18 @@ final class SmartAdvisor {
         ))
 
         // Swap warning (if excessive)
-        let swapInfo = optimizer.getSwapInfo(systemMemory: systemMemory, processes: processes)
+        let swapInfo = optimizer.getSwapInfo(systemMemory: systemMemory, processes: apps)
         if swapInfo.isExcessive {
             // 高メモリアプリを実メモリ付きで提示し、選択したものを実際に終了できるようにする
             // 終了できない CLI/ヘルパー(例: "Codex (Renderer)")は出さない
-            let swappers = swapInfo.topSwappers.filter { isQuittableApp($0, excludeInUse: false) }
+            let listedPIDs = Set((backgroundApps + topApps + leakCandidates).map(\.id))
+            let swappers = swapInfo.topSwappers.filter {
+                !listedPIDs.contains($0.id) && isQuittableApp($0, excludeInUse: false)
+            }
             let swapDetails = swappers.map { proc -> SuggestionDetailItem in
                 SuggestionDetailItem(
                     name: proc.name,
-                    detail: "メモリ \(proc.memoryFormatted) を使用。終了すればSwapが減り改善しますが、作業中のデータは先に保存してください",
+                    detail: "メモリ \(proc.memoryFormatted) を使用。終了する場合は作業中のデータを先に保存してください",
                     sizeMB: proc.memoryMB,
                     isSelected: false,
                     isRecommended: proc.memoryMB > 500
@@ -392,26 +341,21 @@ final class SmartAdvisor {
             suggestions.append(OptimizationSuggestion(
                 type: .swapWarning,
                 title: L10n.suggestSwapHigh(swapUsedFmt),
-                description: L10n.suggestSwapHighDesc,
+                description: L10n.phase1SwapHelp,
                 estimatedSavingMB: totalSwapperMB,
                 detailItems: swapDetails,
                 action: { [weak self] selected in
                     guard let self else { return ActionOutcome(succeeded: false) }
                     let targets = zip(swappers, selected).filter { $0.1.isSelected }.map { $0.0 }
                     guard !targets.isEmpty else { return ActionOutcome(succeeded: false) }
-                    var ok = false
-                    for proc in targets {
-                        if self.optimizer.quitApp(name: proc.name) { ok = true }
-                    }
-                    return ActionOutcome(succeeded: ok)
+                    return await self.optimizer.quitApps(targets)
                 }
             ))
         }
 
         // Sort by estimated savings (highest first), but swap warning always at top if present
         return suggestions.sorted { a, b in
-            if a.type == .swapWarning { return true }
-            if b.type == .swapWarning { return false }
+            if (a.type == .swapWarning) != (b.type == .swapWarning) { return a.type == .swapWarning }
             return a.estimatedSavingMB > b.estimatedSavingMB
         }
     }
@@ -421,78 +365,86 @@ final class SmartAdvisor {
     /// Find apps that are likely running in the background and not actively used
     private func findBackgroundApps(_ processes: [ProcessMemoryInfo]) -> [ProcessMemoryInfo] {
         return processes.filter { proc in
-            !proc.isSystemProcess &&
+            isQuittableApp(proc, excludeInUse: true) &&
             proc.memoryMB > 50 &&
             knownBackgroundApps.contains(where: { proc.name.contains($0) })
         }
     }
 
-    /// quitApp(name:) で実際に終了できる通常アプリか。
-    /// quitApp は NSRunningApplication の localizedName で探すため、同名の Dock アプリ(.regular)が無いものは
-    /// 「提案に出ても実行すると必ず失敗する」ので候補から外す。
-    /// excludeInUse: 最前面・直近10分にアクティブ・自分自身も外す（既定チェックで実行される提案向け）
     private func isQuittableApp(_ proc: ProcessMemoryInfo, excludeInUse: Bool) -> Bool {
-        guard let app = NSWorkspace.shared.runningApplications.first(where: {
-            $0.activationPolicy == .regular && $0.localizedName == proc.name
-        }) else { return false }
-        guard excludeInUse, let bundle = app.bundleIdentifier else { return true }
-        if bundle == Bundle.main.bundleIdentifier { return false }
+        guard proc.id != getpid(), !proc.isSystemProcess, proc.isRegularApplication,
+              let identity = proc.identity, identity.pid == proc.id,
+              let bundle = proc.bundleIdentifier,
+              !Self.neverAutoQuitBundleIDs.contains(bundle.lowercased()), !ProcessMonitor.isTerminal(bundle)
+        else { return false }
+        if !excludeInUse { return true }
         if bundle == NSWorkspace.shared.frontmostApplication?.bundleIdentifier { return false }
-        if AppActivityTracker.shared.wasActiveWithin(minutes: 10, bundleID: bundle) { return false }
-        return true
+        return !AppActivityTracker.shared.wasActiveWithin(minutes: 10, bundleID: bundle)
     }
 
     // MARK: - Heavy Memory Apps (選択式・自動終了しない)
 
-    /// 終了しても安全確認なしにデータが飛ぶため候補から除外する bundle ID（小文字比較）。
-    /// ターミナル系（実行中プロセスが消える）と仮想マシン（保存前のVMが飛ぶ）。
+    /// Keep core macOS apps and VM hosts out of regular quit suggestions.
     private static let neverAutoQuitBundleIDs: Set<String> = [
         "com.apple.finder", "com.apple.dock", "com.apple.loginwindow",
         "com.apple.systemuiserver", "com.apple.controlcenter",
-        "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp-stable",
-        "com.mitchellh.ghostty", "com.parallels.desktop.console",
+        "com.parallels.desktop.console",
         "com.vmware.fusion", "com.utmapp.utm",
     ]
 
-    /// メモリ使用量の多いアプリを「選択式の終了候補」として返す（RSS降順・上位5件）。
-    /// 自動終了はしない前提。Dockに出る通常アプリ(.regular)に限定し、最前面/直近10分アクティブ/
-    /// 自分自身/システム/ターミナル・VM/既存26リスト該当を除外する。
-    /// （検証スクリプト scripts/verify_heavy_app_candidates.sh から呼ぶため internal）
+    /// Selected-only app candidates, ordered by the app's measured memory including helpers.
     func findTopMemoryApps(_ processes: [ProcessMemoryInfo]) -> [ProcessMemoryInfo] {
-        // Dockに出る通常アプリの pid→NSRunningApplication。
-        // これで daemon / メニューバー常駐(.accessory) / Helper・Renderer・GPU子プロセスは自然に落ちる
-        // （子プロセス単体killはタブ消失や親クラッシュの原因になるため候補にしない）。
-        let regularByPid = Dictionary(
-            NSWorkspace.shared.runningApplications
-                .filter { $0.activationPolicy == .regular }
-                .map { ($0.processIdentifier, $0) },
-            uniquingKeysWith: { a, _ in a }
-        )
-        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let selfBundle = Bundle.main.bundleIdentifier
+        topMemoryCandidates(ProcessMonitor.aggregateByApp(processes))
+    }
 
-        let candidates = processes.filter { proc -> Bool in
-            guard proc.memoryMB >= 200, !proc.isSystemProcess else { return false }
-            guard let app = regularByPid[proc.id] else { return false }  // Dockアプリのみ
-            let bundle = app.bundleIdentifier ?? proc.bundleIdentifier
-            if let bundle {
-                if bundle == frontBundle { return false }           // 最前面
-                if bundle == selfBundle { return false }            // 自分自身
-                if Self.neverAutoQuitBundleIDs.contains(bundle.lowercased()) { return false }
-                if AppActivityTracker.shared.wasActiveWithin(minutes: 10, bundleID: bundle) { return false }  // 直近使用
-            }
-            // 26リスト該当は自動推奨枠で別掲されるため二重掲載しない
-            if knownBackgroundApps.contains(where: { proc.name.contains($0) }) { return false }
-            return true
+    private func topMemoryCandidates(_ apps: [ProcessMemoryInfo]) -> [ProcessMemoryInfo] {
+        Array(apps.filter { proc in
+            proc.memoryMB >= 200 && isQuittableApp(proc, excludeInUse: true)
+                && !knownBackgroundApps.contains(where: { proc.name.contains($0) })
+        }.prefix(5))
+    }
+
+    private func tabSuggestion(_ tabs: [ChromeTab], browser: TabBrowser) -> OptimizationSuggestion? {
+        let duplicates = Set(chromeAnalyzer.findDuplicates(in: tabs).map(\.id))
+        let candidates = tabs.filter { tab in
+            guard !tab.url.isEmpty else { return false }
+            return tab.requiresExplicitSelection || tab.category == .closeable
+                || (browser == .chrome && duplicates.contains(tab.id))
         }
+        guard !candidates.isEmpty else { return nil }
 
-        return Array(candidates.sorted { $0.memoryMB > $1.memoryMB }.prefix(5))
+        let details = candidates.map { tab in
+            let isBlank = tab.url == "about:blank" || tab.url == "chrome://newtab/"
+            return SuggestionDetailItem(
+                name: tab.title.isEmpty ? browser.name : String(tab.title.prefix(40)),
+                detail: tab.requiresExplicitSelection ? L10n.phase1ProtectedTab : classifyTabReason(tab),
+                sizeMB: 0,
+                isSelected: isBlank && !tab.requiresExplicitSelection,
+                isRecommended: isBlank && !tab.requiresExplicitSelection
+            )
+        }
+        return OptimizationSuggestion(
+            type: browser == .chrome ? .closeTab : .closeSafariTab,
+            title: browser == .chrome ? L10n.suggestCloseChromeTabs(count: candidates.count)
+                                      : L10n.suggestCloseSafariTabs(count: candidates.count),
+            description: L10n.closedTabsNote,
+            estimatedSavingMB: 0,
+            detailItems: details,
+            action: { [chromeAnalyzer] selected in
+                let targets = zip(candidates, selected).filter { $0.1.isSelected }.map { $0.0 }
+                return await chromeAnalyzer.closeTabs(targets)
+            }
+        )
+    }
+
+    static func shouldSuggestMacRestart(swapMB: Double, uptime: TimeInterval) -> Bool {
+        swapMB >= 8_192 && uptime >= 7 * 86_400
     }
 
     // MARK: - Tab Classification
 
     private func classifyTabReason(_ tab: ChromeTab) -> String {
-        if tab.url == "chrome://newtab/" { return "空の新しいタブ — 閉じる推奨" }
+        if tab.url == "chrome://newtab/" || tab.url == "about:blank" { return "空の新しいタブ — 閉じる推奨" }
         if tab.url.contains("login") || tab.url.contains("auth") { return "ログインページ — 再ログイン不要なら閉じる推奨" }
         if tab.title.contains("404") || tab.title.lowercased().contains("error") { return "エラーページ — 閉じる推奨" }
         if tab.title.lowercased().contains("not found") { return "ページ未検出 — 閉じる推奨" }
@@ -501,11 +453,4 @@ final class SmartAdvisor {
         return "重複タブ — 1つだけ残せば十分"
     }
 
-    private func classifySafariTabReason(title: String, url: String) -> String {
-        if url.contains("about:blank") || title.isEmpty { return "空白タブ — 閉じる推奨" }
-        if title.contains("404") || title.lowercased().contains("error") { return "エラーページ — 閉じる推奨" }
-        if url.contains("google.com/search") || url.contains("bing.com/search") { return "検索結果ページ — 閉じる推奨" }
-        if title.lowercased().contains("favorites") { return "お気に入りページ — 閉じる推奨" }
-        return "不要なタブ"
-    }
 }

@@ -5,23 +5,15 @@ import AppKit
 final class MemoryOptimizer {
 
     private let fileManager = FileManager.default
+    private let measurementMonitor = ProcessMonitor()
+    @MainActor private static var terminationsInFlight: Set<ProcessIdentity> = []
 
-    /// Results of an optimization run
-    struct OptimizationResult {
-        let freedMB: Double        // 実際に増えたRAM空き(MB)
-        let freedDiskMB: Double    // 実際に空けたディスク容量(MB)（キャッシュ/ゴミ箱）
-        let closedTabs: Int
-        let quitApps: [String]
-        // 「解放MBだけだと効果が見えにくい」ため、実行前後の実測で"何が起きたか"も返す。
-        /// 実行前後のメモリ使用率(%)。使用 = active + wired + compressed（空き指標と同一式）
-        var usedPercentBefore: Double = 0
-        var usedPercentAfter: Double = 0
-        /// 圧縮メモリの減少量(MB)。終了したアプリの圧縮ページが返った分
-        var compressedFreedMB: Double = 0
-        /// 実際に終了したアプリ数／閉じたタブ数（選択されて成功した項目数）
-        var quitAppCount: Int = 0
-        var closedTabCount: Int = 0
-    }
+    static let bootTime: Int? = {
+        var bootTime = timeval()
+        var size = MemoryLayout<timeval>.size
+        guard sysctlbyname("kern.boottime", &bootTime, &size, nil, 0) == 0 else { return nil }
+        return bootTime.tv_sec
+    }()
 
     /// ブラウザ単位のキャッシュ情報。表示に合算した全パスを削除時にも保持する。
     struct BrowserCacheInfo {
@@ -32,41 +24,93 @@ final class MemoryOptimizer {
 
     // MARK: - App Management
 
-    /// Quit a running application by name
-    func quitApp(name: String) -> Bool {
-        let runningApps = NSWorkspace.shared.runningApplications
-        guard let app = runningApps.first(where: { $0.localizedName == name }) else {
-            return false
+    /// Only the identity captured when the user saw the candidate may receive a request.
+    @MainActor
+    func terminate(_ expected: ProcessIdentity?, name: String, allowCommandLine: Bool = false,
+                   restart: Bool = false) async -> TargetOutcome {
+        guard let identity = expected, identity.pid != getpid(),
+              identity.matches(ProcessIdentity.read(identity.pid)) else {
+            return .init(status: .skipped, reason: .targetChanged, target: name)
         }
-        return app.terminate()
-    }
+        guard Self.terminationsInFlight.insert(identity).inserted else {
+            return .init(status: .skipped, reason: .alreadyRequested, target: name)
+        }
+        defer { Self.terminationsInFlight.remove(identity) }
 
-    /// Force quit a running application by PID
-    func forceQuitApp(pid: pid_t) -> Bool {
-        kill(pid, SIGTERM) == 0
-    }
+        let pid = identity.pid
+        let runningApplication = NSRunningApplication(processIdentifier: pid)
+        let app = runningApplication?.bundleURL == nil ? nil : runningApplication
+        let relaunchURL = app?.bundleURL
+        guard app != nil || allowCommandLine, !restart || relaunchURL != nil else {
+            return .init(status: .skipped, reason: .unavailable, target: name)
+        }
 
-    /// Restart an application (quit then relaunch)
-    func restartApp(name: String, bundleIdentifier: String?) async -> Bool {
-        guard quitApp(name: name) else { return false }
+        let members: [(ProcessIdentity, Double)]
+        if app?.activationPolicy == .regular {
+            let inventory = measurementMonitor.getAllProcesses()
+            members = (ProcessMonitor.groupByOwner(inventory)[pid] ?? []).compactMap { sample in
+                guard let id = sample.identity, let footprint = sample.footprintMB else { return nil }
+                return (id, footprint)
+            }
+        } else if let footprint = ProcessMonitor.physicalFootprintMB(pid) {
+            members = [(identity, footprint)]
+        } else {
+            members = []
+        }
 
-        // Wait for the app to fully quit
-        try? await Task.sleep(nanoseconds: 2_000_000_000) // 2 seconds
-
-        // Relaunch
-        if let bundleID = bundleIdentifier,
-           let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            do {
-                try await NSWorkspace.shared.openApplication(at: appURL, configuration: .init())
-                return true
-            } catch {
-                print("Failed to relaunch \(bundleID): \(error)")
-                return false
+        if let app {
+            guard identity.matches(ProcessIdentity.read(pid)), !app.isTerminated else {
+                return .init(status: .skipped, reason: .targetChanged, target: name)
+            }
+            guard app.terminate() else {
+                return .init(status: .failed, reason: .requestRejected, target: name)
             }
         } else {
-            // Fallback: try to open by name
-            return await runShellCommand("/usr/bin/open", arguments: ["-a", name])
+            guard ProcessIdentity.supportsVerifiedSignal,
+                  ProcessIdentity.bsdInfo(pid)?.pbi_uid == geteuid(),
+                  let token = identity.auditToken() else {
+                return .init(status: .skipped, reason: .unavailable, target: name)
+            }
+            let status = ProcessIdentity.sendVerifiedSignal(SIGTERM, token: token)
+            if status == ESRCH || status == ESTALE {
+                return .init(status: .skipped, reason: .targetChanged, target: name)
+            }
+            guard status == 0 else {
+                return .init(status: .failed, reason: .requestRejected, target: name)
+            }
         }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(2)
+        while app?.isTerminated != true && !identity.hasExited() {
+            guard clock.now < deadline, !Task.isCancelled else {
+                return .init(status: .requested, target: name)
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        let exitedMembers = members.filter { $0.0 == identity || $0.0.hasExited() }
+        let exitedMB = exitedMembers.isEmpty ? nil : exitedMembers.reduce(0.0) { $0 + $1.1 }
+
+        if restart, let relaunchURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            do {
+                try await NSWorkspace.shared.openApplication(at: relaunchURL, configuration: config)
+            } catch {
+                return .init(status: .failed, reason: .relaunchFailed,
+                             exitedFootprintMB: exitedMB, target: name, processExited: true)
+            }
+        }
+        return .init(status: .completed, exitedFootprintMB: exitedMB, target: name, processExited: true)
+    }
+
+    @MainActor
+    func quitApps(_ apps: [ProcessMemoryInfo], allowCommandLine: Bool = false) async -> ActionOutcome {
+        var outcomes: [TargetOutcome] = []
+        for app in apps {
+            outcomes.append(await terminate(app.identity, name: app.name, allowCommandLine: allowCommandLine))
+        }
+        return .init(targets: outcomes)
     }
 
     // MARK: - DNS Cache Flush
@@ -310,62 +354,6 @@ final class MemoryOptimizer {
         return max(0, sizeBefore - sizeAfter)
     }
 
-    // MARK: - Safari Tab Analysis
-
-    /// Fetch Safari tabs via AppleScript
-    func fetchSafariTabs() async -> [(title: String, url: String, index: Int, windowIndex: Int)] {
-        let script = """
-        tell application "System Events"
-            if not (exists process "Safari") then return ""
-        end tell
-        tell application "Safari"
-            set tabList to {}
-            set windowCount to count of windows
-            repeat with w from 1 to windowCount
-                set tabCount to count of tabs of window w
-                repeat with t from 1 to tabCount
-                    set tabName to name of tab t of window w
-                    set tabURL to URL of tab t of window w
-                    set end of tabList to (w as text) & "|||" & (t as text) & "|||" & tabName & "|||" & tabURL
-                end repeat
-            end repeat
-            set AppleScript's text item delimiters to "\\n"
-            return tabList as text
-        end tell
-        """
-
-        guard let result = await runAppleScript(script), !result.isEmpty else { return [] }
-
-        var tabs: [(title: String, url: String, index: Int, windowIndex: Int)] = []
-        for line in result.components(separatedBy: "\n") {
-            let parts = line.components(separatedBy: "|||")
-            guard parts.count >= 4 else { continue }
-            let wIndex = Int(parts[0].trimmingCharacters(in: .whitespaces)) ?? 1
-            let tIndex = Int(parts[1].trimmingCharacters(in: .whitespaces)) ?? 1
-            // URLは末尾・タイトルは中間結合（タイトルに "|||" が含まれても取り違えない）
-            let url = parts[parts.count - 1]
-            let title = parts[2..<(parts.count - 1)].joined(separator: "|||")
-            tabs.append((title: title, url: url, index: tIndex, windowIndex: wIndex))
-        }
-        return tabs
-    }
-
-    /// Close a Safari tab
-    func closeSafariTab(windowIndex: Int, tabIndex: Int) async -> Bool {
-        let script = """
-        tell application "Safari"
-            try
-                close tab \(tabIndex) of window \(windowIndex)
-                return "success"
-            on error
-                return "error"
-            end try
-        end tell
-        """
-        let result = await runAppleScript(script)
-        return result == "success"
-    }
-
     // MARK: - Swap Analysis
 
     /// Detailed swap information
@@ -432,122 +420,44 @@ final class MemoryOptimizer {
 
     // MARK: - Batch Optimization
 
-    /// Execute a list of optimization suggestions
-    /// - Parameter onProgress: 1件ごとに (index, done) を MainActor で通知する。
-    ///   done=false は「その項目の処理を開始」、done=true は「完了」。UI のステップ実況に使う。
+    /// Records actual outcomes and system measurements for the approved suggestions.
+    @discardableResult
     func executeOptimizations(
         _ suggestions: [OptimizationSuggestion],
+        source: String = "one_click",
+        auditStore: OptimizationAuditStore = .shared,
         onProgress: (@MainActor (_ index: Int, _ done: Bool) -> Void)? = nil
-    ) async -> OptimizationResult {
-        var closedTabs = 0
-        var quitApps: [String] = []
-        var freedDiskMB: Double = 0
+    ) async -> OptimizationAuditStore.ExecutionRecord? {
+        let approved = suggestions.filter(\.hasSelectedTargets)
+        guard !approved.isEmpty else { return nil }
+
+        let before = MemoryMeasurement(measurementMonitor.sampleMemory())
+        var actions: [MemoryRun.Action] = []
+        var freedDiskMB = 0.0
         var anySucceeded = false
-        var quitAppCount = 0
-        var closedTabCount = 0
-
-        // 実際に解放されたメモリを測るため、実行前の空き・使用率・圧縮量を記録
-        let snapshotBefore = memorySnapshot()
-        let freeBefore = currentFreeMemoryMB()
-
-        for (index, suggestion) in suggestions.enumerated() {
-            if let onProgress { await MainActor.run { onProgress(index, false) } }
-            // 選択中の detailItems だけを処理対象にする
+        for (index, suggestion) in approved.enumerated() {
+            if let onProgress { await onProgress(index, false) }
             let outcome = await suggestion.action(suggestion.detailItems)
-            // キャッシュ/ゴミ箱が空けたディスク容量を実測ベースで積算
+            var targets = outcome.targets
+            if targets.isEmpty {
+                targets = [.init(status: outcome.succeeded ? .completed : .failed)]
+            }
+            actions.append(.init(type: suggestion.type, title: suggestion.title, targets: targets))
             freedDiskMB += outcome.freedDiskMB
-            if outcome.succeeded {
-                anySucceeded = true
-                // 選択されて実行対象になった子項目数（子項目が無い提案は1件扱い）
-                let selectedCount = suggestion.detailItems.isEmpty
-                    ? 1 : suggestion.detailItems.filter(\.isSelected).count
-                switch suggestion.type {
-                case .closeTab, .closeSafariTab:
-                    closedTabs += 1
-                    closedTabCount += selectedCount
-                case .quitApp, .quitHeavyApp:
-                    quitApps.append(suggestion.title)
-                    quitAppCount += selectedCount
-                default:
-                    break
-                }
-            }
-            if let onProgress { await MainActor.run { onProgress(index, true) } }
+            anySucceeded = anySucceeded || outcome.succeeded
+            if let onProgress { await onProgress(index, true) }
         }
 
-        // アプリ終了(terminate は非同期)のメモリ返却が反映されるまで、
-        // 空きメモリが「安定する」まで待ってから実測する。
-        // 固定1.5秒だと返却前に測って過小表示になりやすかった。
-        // 0.5秒ごとにサンプルし、2回続けて変化が小さければ安定とみなす（最大約5秒）。
-        var freeAfter = currentFreeMemoryMB()
-        var stableStreak = 0
-        for _ in 0..<10 {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            let sample = currentFreeMemoryMB()
-            if abs(sample - freeAfter) < 25 {   // 25MB以内の変動は安定とみなす
-                stableStreak += 1
-            } else {
-                stableStreak = 0
-            }
-            freeAfter = sample
-            if stableStreak >= 2 { break }
-        }
-        // 「実際に増えた空きメモリ」を報告（この指標はメニューバー/ゲージの空き表示と同一式なので、
-        //  報告値とゲージの動きが一致する）。負やノイズは0に丸める。
-        let freedMB = max(0, freeAfter - freeBefore)
-        let snapshotAfter = memorySnapshot()
-        let compressedFreedMB = max(0, (snapshotBefore?.compressedMB ?? 0) - (snapshotAfter?.compressedMB ?? 0))
-
-        let result = OptimizationResult(
-            freedMB: freedMB,
-            freedDiskMB: freedDiskMB,
-            closedTabs: closedTabs,
-            quitApps: quitApps,
-            usedPercentBefore: usedPercent(snapshotBefore),
-            usedPercentAfter: usedPercent(snapshotAfter),
-            compressedFreedMB: compressedFreedMB,
-            quitAppCount: quitAppCount,
-            closedTabCount: closedTabCount
+        // Let the OS reflect completed actions before taking the second snapshot.
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+        let after = MemoryMeasurement(measurementMonitor.sampleMemory())
+        let freeDelta = before.flatMap { start in after.map { $0.freeMB - start.freeMB } } ?? 0
+        let run = MemoryRun(actions: actions, before: before, after: after, bootTime: Self.bootTime)
+        return auditStore.recordExecution(
+            source: source, action: approved.map { $0.type.rawValue }.joined(separator: " / "),
+            succeeded: anySucceeded, freedDiskMB: freedDiskMB, freedMemoryMB: freeDelta,
+            memoryRun: run
         )
-        if !suggestions.isEmpty {
-            OptimizationAuditStore.shared.recordExecution(
-                source: "one_click",
-                action: suggestions.map { $0.type.rawValue }.joined(separator: " / "),
-                succeeded: anySucceeded,
-                freedDiskMB: freedDiskMB,
-                freedMemoryMB: freedMB
-            )
-        }
-        return result
-    }
-
-    /// 現在の空きメモリ(MB)。最適化前後の差分で実解放量を測るのに使う。
-    func currentFreeMemoryMB() -> Double {
-        guard let s = memorySnapshot() else { return 0 }
-        return max(0, s.totalMB - s.usedMB)
-    }
-
-    /// 空き指標と同一式（used = active + wired + compressed）のスナップショット。
-    private func memorySnapshot() -> (totalMB: Double, usedMB: Double, compressedMB: Double)? {
-        var stats = vm_statistics64()
-        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
-        let host = mach_host_self()
-        let result = withUnsafeMutablePointer(to: &stats) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(host, HOST_VM_INFO64, $0, &count)
-            }
-        }
-        guard result == KERN_SUCCESS else { return nil }
-        let mbPerPage = Double(vm_kernel_page_size) / 1024 / 1024
-        let totalMB = Double(ProcessInfo.processInfo.physicalMemory) / 1024 / 1024
-        let compressedMB = Double(stats.compressor_page_count) * mbPerPage
-        let usedMB = (Double(stats.active_count) + Double(stats.wire_count)) * mbPerPage + compressedMB
-        return (totalMB, usedMB, compressedMB)
-    }
-
-    private func usedPercent(_ s: (totalMB: Double, usedMB: Double, compressedMB: Double)?) -> Double {
-        guard let s, s.totalMB > 0 else { return 0 }
-        return s.usedMB / s.totalMB * 100
     }
 
     // MARK: - Helpers
@@ -568,22 +478,6 @@ final class MemoryOptimizer {
                 } catch {
                     print("Command failed: \(error)")
                     continuation.resume(returning: false)
-                }
-            }
-        }
-    }
-
-    private func runAppleScript(_ source: String) async -> String? {
-        // NSAppleScript はメインスレッド専用（バックグラウンド実行は稀にクラッシュ/失敗する）ため main で実行する
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async {
-                let script = NSAppleScript(source: source)
-                var error: NSDictionary?
-                let result = script?.executeAndReturnError(&error)
-                if error != nil {
-                    continuation.resume(returning: nil)
-                } else {
-                    continuation.resume(returning: result?.stringValue ?? "")
                 }
             }
         }

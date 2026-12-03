@@ -147,13 +147,14 @@ struct DiagnosisFinding: Identifiable, Codable {
     let fixTarget: String
     /// Key-value data for AI chat context
     let rawData: [String: String]
+    let processIdentity: ProcessIdentity?
 
     var canExecuteFix: Bool { isAutoFixable && fixAction != .none && fixAction != .purgeRAM }
 
     init(category: DiagnosisCategory, severity: DiagnosisSeverity, title: String,
          detail: String, suggestion: String, isAutoFixable: Bool = false,
          fixAction: DiagnosisFixAction = .none, fixTarget: String = "",
-         rawData: [String: String] = [:]) {
+         rawData: [String: String] = [:], processIdentity: ProcessIdentity? = nil) {
         self.id = UUID()
         self.category = category
         self.severity = severity
@@ -164,6 +165,7 @@ struct DiagnosisFinding: Identifiable, Codable {
         self.fixAction = fixAction
         self.fixTarget = fixTarget
         self.rawData = rawData
+        self.processIdentity = processIdentity
     }
 }
 

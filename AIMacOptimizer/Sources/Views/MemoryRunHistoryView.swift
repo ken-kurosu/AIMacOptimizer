@@ -154,9 +154,9 @@ struct MemoryRunHistoryView: View {
             }
             if target.status == .requested {
                 if action.type == .restartApp {
-                    return L10n.memoryText("終了要求を送信済み。終了確認を待っています。再起動は未実行です。",
-                                           "Quit requested. The app has yet to exit. Relaunch has not started.",
-                                           "已发送退出请求，仍在等待应用退出。尚未重新启动。")
+                    return L10n.memoryText("終了要求を送信済み。再起動は未実行です。アプリが閉じたら、必要に応じて手動で開いてください。",
+                                           "Quit requested. Relaunch has not started. Once the app closes, reopen it manually if needed.",
+                                           "已发送退出请求，尚未重新启动。应用关闭后，如有需要请手动重新打开。")
                 }
                 return L10n.memoryText("終了要求を送信済み。保存確認などで待機中です。",
                                        "Quit requested. The app may be waiting for you to save.",

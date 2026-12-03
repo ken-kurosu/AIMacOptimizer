@@ -36,22 +36,36 @@ struct ChromeTab: Identifiable {
             ((first == "log" || first == "sign") && second == "in") || (first == "search" && second == "results")
         }) { return true }
 
-        guard let location = URLComponents(string: url) else { return false }
+        // 解析できない URL は判定できないので、安全側（明示選択が必要）に倒す。
+        guard let location = URLComponents(string: url) else { return true }
         let host = (location.host ?? "").lowercased().split(separator: ".")
-        if host.contains(where: Self.authenticationTerms.contains) { return true }
+        if host.contains(where: { Self.containsAuthenticationWord($0) }) { return true }
         let segments = location.path.lowercased().split(separator: "/")
         if segments.contains(where: { segment in
-            let name = segment.prefix(while: { $0 != "." })
-            return Self.authenticationTerms.contains(name) || name == "search" || name == "search-results"
+            // `wp-login.php` や `customer_login` のような連結語も単語単位で照合する。
+            Self.containsAuthenticationWord(segment) || Self.words(in: segment).first == "search"
         }) { return true }
         return location.queryItems?.contains { $0.name.lowercased() == "q" } == true
     }
 
     private static let authenticationTerms: Set<Substring> = [
         "account", "accounts", "auth", "authenticate", "authorization", "authorize",
-        "login", "log-in", "log_in", "signin", "sign-in", "sign_in",
-        "oauth", "oauth2", "oidc", "saml", "saml2", "sso"
+        "login", "logon", "signin", "signon", "oauth", "oauth2", "oidc", "saml", "saml2", "sso"
     ]
+
+    private static func words(in part: Substring) -> [Substring] {
+        part.split { $0 == "-" || $0 == "_" || $0 == "." || $0 == "+" }
+    }
+
+    /// `lessons` / `association` のような部分一致は拾わず、区切られた単語と
+    /// `log in` / `sign in` の2語の並びだけを認証系とみなす。
+    private static func containsAuthenticationWord(_ part: Substring) -> Bool {
+        let words = words(in: part)
+        if words.contains(where: authenticationTerms.contains) { return true }
+        return zip(words, words.dropFirst()).contains { first, second in
+            (first == "log" || first == "sign") && (second == "in" || second == "on")
+        }
+    }
 
     func matches(_ current: Self) -> Bool {
         guard browser == current.browser, browserProcess == current.browserProcess,

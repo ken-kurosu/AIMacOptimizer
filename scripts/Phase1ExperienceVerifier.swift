@@ -132,7 +132,12 @@ struct Phase1ExperienceVerifier {
             "https://sso.example.com/dashboard", "https://portal.sso.example.com",
             "https://example.com/identity/%73so", "https://example.com/login.php",
             "https://example.com/oauth2/authorize", "https://example.com/search/",
-            "https://example.com/results?src=menu&q=fixture"
+            "https://example.com/results?src=menu&q=fixture",
+            "https://example.com/wp-login.php", "https://example.com/user/login-redirect",
+            "https://example.com/customer_login", "https://example.com/signin-oidc",
+            "https://example.com/users/sign_in", "https://example.com/log-in",
+            "https://accounts.google.com/o", "https://login.microsoftonline.com/common",
+            "https://example.com/search-results"
         ]
         let unrelatedURLs = [
             "https://example.com/lessons", "https://association.example.com",

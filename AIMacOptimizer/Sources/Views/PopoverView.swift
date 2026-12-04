@@ -873,59 +873,6 @@ struct StorageTabView: View {
                 .padding(.top, 4)
             }
 
-            // Inline confirmation banner (replaces .alert to keep popover open)
-            if let action = confirmAction, !confirmSubItems.isEmpty {
-                VStack(spacing: 8) {
-                    HStack {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundColor(.orange)
-                            .font(.system(size: 14))
-                        Text(L10n.confirm)
-                            .font(.caption)
-                            .fontWeight(.semibold)
-                        Spacer()
-                    }
-
-                    let totalSizeMB = confirmSubItems.reduce(0.0) { $0 + $1.sizeMB }
-                    let sizeStr = totalSizeMB >= 1024
-                        ? String(format: "%.1f GB", totalSizeMB / 1024)
-                        : String(format: "%.0f MB", totalSizeMB)
-                    Text(L10n.confirmStorageAction(parent: confirmParentName, count: confirmSubItems.count, size: sizeStr, action: action.localizedName))
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    HStack(spacing: 10) {
-                        Spacer()
-                        Button {
-                            confirmSubItems = []
-                            confirmAction = nil
-                            confirmCategory = nil
-                        } label: {
-                            Text(L10n.cancel)
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button {
-                            executeConfirmedAction()
-                        } label: {
-                            Text(action.localizedName)
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                        .controlSize(.small)
-                    }
-                }
-                .padding(10)
-                .background(Color.orange.opacity(0.08))
-                .cornerRadius(8)
-                .padding(.horizontal, 8)
-                .padding(.top, 4)
-            }
-
             storageOverview
             storageAffiliateBanner
             iCloudEvictAction
@@ -958,20 +905,15 @@ struct StorageTabView: View {
                 storageItemsList
             }
 
-            if let message = cleanupMessage {
-                Text(message)
-                    .font(.caption)
-                    .foregroundColor(message.contains("❌") ? .red : .green)
-                    .padding(.bottom, 8)
-                    .onAppear {
-                        // Auto-dismiss after 4 seconds
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-                            withAnimation { cleanupMessage = nil }
-                        }
-                    }
-            }
         }
         }
+        // 確認と結果は画面の下に固定して出す。スクロール先頭に出すと、下の方のファイルで
+        // ゴミ箱を押したときに画面外になり、押しても何も起きないように見えていた
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            storageBottomBar
+        }
+        .animation(.easeOut(duration: 0.18), value: confirmAction)
+        .animation(.easeOut(duration: 0.18), value: cleanupMessage)
         // 表示時と、削除で空きが変わった時に「〇〇GB空き」を即更新する
         .task(id: showAffiliateRecommendations) {
             analyzer.storageInfo = analyzer.getStorageInfo()
@@ -980,6 +922,92 @@ struct StorageTabView: View {
         .onChange(of: diskGuard.lastAutoCleanSummary) { _ in
             analyzer.storageInfo = analyzer.getStorageInfo()
         }
+    }
+
+    // MARK: - 画面下の確認バー／結果
+
+    @ViewBuilder
+    private var storageBottomBar: some View {
+        if let action = confirmAction, !confirmSubItems.isEmpty {
+            storageConfirmBar(action)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if let message = cleanupMessage {
+            let failed = message.contains("❌")
+            HStack(spacing: 6) {
+                Image(systemName: failed ? "xmark.octagon.fill" : "checkmark.circle.fill")
+                    .foregroundColor(failed ? .red : .green)
+                Text(message)
+                    .font(.system(size: 11, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke((failed ? Color.red : Color.green).opacity(0.5), lineWidth: 1))
+            .shadow(color: .black.opacity(0.15), radius: 6, y: -1)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 8)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .onAppear {
+                // 4秒で自動的に消す
+                let shown = message
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                    if cleanupMessage == shown { withAnimation { cleanupMessage = nil } }
+                }
+            }
+        }
+    }
+
+    /// ゴミ箱/iCloud へ移す前の確認（popover を閉じないよう .alert ではなくその場に出す）
+    private func storageConfirmBar(_ action: StorageAction) -> some View {
+        let totalSizeMB = confirmSubItems.reduce(0.0) { $0 + $1.sizeMB }
+        let sizeStr = totalSizeMB >= 1024
+            ? String(format: "%.1f GB", totalSizeMB / 1024)
+            : String(format: "%.0f MB", totalSizeMB)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundColor(.orange)
+                    .font(.system(size: 15))
+                Text(L10n.confirm)
+                    .font(.system(size: 12, weight: .bold))
+                Spacer()
+            }
+            Text(L10n.confirmStorageAction(parent: confirmParentName, count: confirmSubItems.count, size: sizeStr, action: action.localizedName))
+                .font(.system(size: 11))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                Spacer()
+                Button {
+                    confirmSubItems = []
+                    confirmAction = nil
+                    confirmCategory = nil
+                } label: {
+                    Text(L10n.cancel)
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .keyboardShortcut(.cancelAction)
+
+                Button {
+                    executeConfirmedAction()
+                } label: {
+                    Text(action.localizedName)
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.regular)
+            }
+        }
+        .padding(12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.orange, lineWidth: 1.5))
+        .shadow(color: .black.opacity(0.25), radius: 10, y: -2)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 8)
     }
 
     private func refreshAffiliateRecommendations() {
